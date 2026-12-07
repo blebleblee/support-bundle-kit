@@ -3,7 +3,7 @@
 ## Building the Binaries and Container Images
 
 ### 1. Do You Need to Compile?
-- **Using Prebuilt Images:** If you just want to run the manager on your Kubernetes cluster, you **do not** need to compile anything. The deployment manifests default to the upstream `rancher/support-bundle-kit:master-head`, which does not contain this fork's changes; builds of this fork are published to `ghcr.io/blebleblee/support-bundle-kit` (see [Images](#images)).
+- **Using Prebuilt Images:** If you just want to run the manager on your Kubernetes cluster, you **do not** need to compile anything. The deployment manifests default to the upstream `rancher/support-bundle-kit:master-head`, which does not contain this fork's changes; builds of this fork are published to `ghcr.io/blebleblee/support-bundle-kit` (see [Images](#images)). The standalone manifest and `hack/collect-standalone.sh` use `ghcr.io/blebleblee/support-bundle-kit:v1.1.1-dev.24-442b20fe@sha256:6715755d31a377fa5336dcc2acb27d70cdac2cc17768f33eb70df87dc2df4ad0`.
 - **Using Custom Changes:** If you have made changes to the collector scripts or Go source code and want to deploy them to a cluster, you need to compile the binaries and build the container image.
 - **Using the Simulator:** To run the `simulator` CLI tool locally, you can compile the Go binary for your machine.
 

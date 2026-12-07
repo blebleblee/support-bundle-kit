@@ -22,7 +22,7 @@
 
 set -euo pipefail
 
-DEFAULT_IMAGE="rancher/support-bundle-kit:master-head"
+DEFAULT_IMAGE="ghcr.io/blebleblee/support-bundle-kit:v1.1.1-dev.24-442b20fe@sha256:6715755d31a377fa5336dcc2acb27d70cdac2cc17768f33eb70df87dc2df4ad0"
 TEMPLATE_NAME="sbk-standalone"
 # The types --exclude-rancher-credentials excludes, left out of the generated
 # RBAC. Keep in sync with RancherCredentialResources (pkg/manager/manager.go);

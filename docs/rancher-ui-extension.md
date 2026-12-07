@@ -90,7 +90,7 @@ The behaviour described here is opt-in in the manager. The extension starts it w
 
 ## Collector image
 
-These options need a manager image built from this repository's current code. The extension defaults to such a build from `ghcr.io/blebleblee/support-bundle-kit`, pinned by digest (see [Development](./development.md#images)). The upstream `rancher/support-bundle-kit:master-head` image does not have them. The dialog shows the image and lets an administrator change it (for a mirror).
+These options need a manager image built from this repository's current code. The extension defaults to such a build pinned by digest: `ghcr.io/blebleblee/support-bundle-kit:v1.1.1-dev.24-442b20fe@sha256:6715755d31a377fa5336dcc2acb27d70cdac2cc17768f33eb70df87dc2df4ad0` (see [Development](./development.md#images)). The upstream `rancher/support-bundle-kit:master-head` image does not have them. The dialog shows the image and lets an administrator change it (for a mirror).
 
 ---
 

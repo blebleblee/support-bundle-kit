@@ -232,7 +232,7 @@ spec:
       # END-PLACEMENT
       containers:
         - name: manager
-          image: rancher/support-bundle-kit:master-head
+          image: ghcr.io/blebleblee/support-bundle-kit:v1.1.1-dev.24-442b20fe@sha256:6715755d31a377fa5336dcc2acb27d70cdac2cc17768f33eb70df87dc2df4ad0
           imagePullPolicy: IfNotPresent
           args:
             - /usr/bin/support-bundle-kit
@@ -286,7 +286,7 @@ spec:
                   apiVersion: v1
                   fieldPath: metadata.namespace
             - name: SUPPORT_BUNDLE_IMAGE
-              value: rancher/support-bundle-kit:master-head
+              value: ghcr.io/blebleblee/support-bundle-kit:v1.1.1-dev.24-442b20fe@sha256:6715755d31a377fa5336dcc2acb27d70cdac2cc17768f33eb70df87dc2df4ad0
             # The manager adds its built-in namespaces (kube-system, cattle-system, ...);
             # namespaces that do not exist are recorded in bundleGenerationError.log.
             - name: SUPPORT_BUNDLE_TARGET_NAMESPACES

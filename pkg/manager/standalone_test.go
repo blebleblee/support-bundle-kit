@@ -155,7 +155,7 @@ func TestCollectStandaloneEndToEnd(t *testing.T) {
 	assert.NotContains(t, m, "sbk-standalone", "every object is renamed for the run")
 	assert.NotContains(t, m, "kind: Namespace")
 	assert.Contains(t, m, "image: registry.example/sbk:test")
-	assert.NotContains(t, m, "rancher/support-bundle-kit:master-head")
+	assert.NotContains(t, m, "ghcr.io/blebleblee/support-bundle-kit")
 	assert.Contains(t, m, "value: default,kube-system,cattle-system,c-m-abcd1234\n")
 	assert.NotContains(t, m, "unrelated")
 
