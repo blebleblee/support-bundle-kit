@@ -46,6 +46,10 @@ type ManagerStatus struct {
 	Progress     int
 	FileName     string
 	FileSize     int64
+	// SecretScanFindings is the number of credential-shaped strings found
+	// in the bundle before packaging with --secret-scan (see secret-scan.txt
+	// in the bundle). Omitted when zero.
+	SecretScanFindings int `json:",omitempty"`
 	// NodeErrors are short messages about node data missing from the bundle
 	// (agents not started, nodes timed out, uploads rejected); the full list
 	// is in bundleGenerationError.log. Omitted when empty, so older clients

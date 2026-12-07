@@ -6,6 +6,7 @@ This page describes the manager's opt-in options for collecting from any Kuberne
 
 | Flag | Environment variable | Default | Effect |
 |---|---|---|---|
+| `--secret-scan` | `SUPPORT_BUNDLE_SECRET_SCAN=true` | off | Scans the bundle before packaging and writes `secret-scan.txt`. See [Secret scan](#secret-scan-report-secret-scan). |
 | `--exclude-rancher-credentials` | `SUPPORT_BUNDLE_EXCLUDE_RANCHER_CREDENTIALS=true` | off | Also excludes the Rancher and Fleet types that hold credentials. See [Exclusions](#exclusions). |
 | `--agent-hardened` | `SUPPORT_BUNDLE_AGENT_HARDENED=true` | off | Read-only host mount, SELinux `spc_t`, no ServiceAccount token, bounded memory and disk for the agents. |
 | `--node-targeting` | `SUPPORT_BUNDLE_NODE_TARGETING=true` | off | Runs agents only on nodes that can run them, gives up nodes that fail during the run, and always removes the agents. |
@@ -21,7 +22,7 @@ This page describes the manager's opt-in options for collecting from any Kuberne
 | `--list-resource-timeout` | `SUPPORT_BUNDLE_LIST_RESOURCE_TIMEOUT` | none | Time limit for all pages of one resource type. A list that hits either limit is recorded as incomplete in `bundleGenerationError.log` and collection moves on. |
 | `--node-bundle-max-bytes` | `SUPPORT_BUNDLE_NODE_BUNDLE_MAX_BYTES` | 0 = unlimited | Largest accepted node bundle upload. A bigger upload is cut off, removed, and answered with `413`. |
 | `--node-upload-budget-bytes` | `SUPPORT_BUNDLE_NODE_UPLOAD_BUDGET_BYTES` | 0 = unlimited | Largest total of all accepted node bundles (a re-upload of a node replaces its earlier size). An upload beyond it is answered with `507` and recorded in `bundleGenerationError.log` and `NodeErrors`. |
-| `--access-token` | `SUPPORT_BUNDLE_ACCESS_TOKEN` | empty | Per-run token. **Set it with the environment variable**: a flag value is visible in the node's process list (`ps`). Collectors run with the variable removed from their environment. When set, `/status`, `/bundle` and `POST /nodes/{name}` require it as the `token` query parameter or the `X-Support-Bundle-Token` header (constant-time compare), and answer `401` otherwise. A rejected upload writes nothing. `/status` needs it too: it reveals the bundle name, phase, file name and size. The token is passed to the agent DaemonSet, which sends it as a header on upload. When the manager reads the variable from a Secret (`valueFrom.secretKeyRef` in its own pod), the agents read the same Secret, so the token is not written into the DaemonSet spec; the literal value is used without such a Secret, when containers of the pod name different Secrets, or when `--access-token` is given on the command line. When empty, the endpoints are open as before. |
+| `--access-token` | `SUPPORT_BUNDLE_ACCESS_TOKEN` | empty | Per-run token. **Set it with the environment variable**: a flag value is visible in the node's process list (`ps`). Collectors run with the variable removed from their environment. When set, `/status`, `/bundle` and `POST /nodes/{name}` require it as the `token` query parameter or the `X-Support-Bundle-Token` header (constant-time compare), and answer `401` otherwise. A rejected upload writes nothing. `/status` needs it too: it reveals the bundle name, phase, file name, size and finding count. The token is passed to the agent DaemonSet, which sends it as a header on upload. When the manager reads the variable from a Secret (`valueFrom.secretKeyRef` in its own pod), the agents read the same Secret, so the token is not written into the DaemonSet spec; the literal value is used without such a Secret, when containers of the pod name different Secrets, or when `--access-token` is given on the command line. When empty, the endpoints are open as before. |
 | (none) | `POD_NAME` | empty | The manager's own pod name; set it from the downward API (`fieldRef: metadata.name`). The manager owns the agent DaemonSet through its pod and finds it by this name first, then by the labels `app=support-bundle-manager` and `rancher/supportbundle=<bundle name>`, then by the host name. Without any of them no node data is collected (reported in `NodeErrors`). |
 | (none) | `POD_NAMESPACE` | the ServiceAccount namespace | The namespace the manager runs in (downward API). The agent DaemonSet and the state are created there. |
 
@@ -76,6 +77,31 @@ The list was checked against the `management.cattle.io`, `fleet.cattle.io`, `ext
 
 - **Log size cap:** the kubelet applies `limitBytes` from the start of the selected lines. When the newest `--pod-log-tail-lines` lines are larger than `--pod-log-limit-bytes`, the end of the log is cut off.
 - **Read-only host mount** (`--agent-hardened`): the host mount is recursively read-only only where the runtime supports it (Kubernetes 1.30+ with a recent containerd). Elsewhere, mounts below `/` on the host (e.g. `/var`) stay writable in the agent. The collectors do not write to the host, except supportconfig.
+
+## Secret scan report (`--secret-scan`)
+
+A credential can end up in a bundle in many places (an object field, a log line, a ConfigMap value, a node file). With `--secret-scan`, before packaging the manager scans every text file of the bundle, including the files inside the node zips, for well-known credential shapes:
+
+| Kind | Shape |
+|---|---|
+| `pem-private-key` | `-----BEGIN ... PRIVATE KEY-----` |
+| `jwt` | three base64url parts whose header decodes to JSON with `alg` (ServiceAccount tokens included) |
+| `github-token` | `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_` tokens and `github_pat_` |
+| `aws-access-key-id` | `AKIA`/`ASIA` + 16 characters (the documented `...EXAMPLE` key is ignored) |
+| `slack-token` | `xox?-` tokens and Slack webhook URLs |
+| `rancher-api-token` | `token-xxxxx:<secret>` and kubeconfig tokens `kubeconfig-u-xxxxx:<secret>` |
+| `authorization-bearer` | `Authorization: Bearer <20+ characters>` |
+| `aws-secret-access-key` | `aws_secret_access_key` / `AWS_SECRET_ACCESS_KEY` / `secretAccessKey` followed by a 40 character key |
+| `url-password` | `scheme://user:pass@` where `pass` is not masked |
+| `url-token` | the token of `/v3/import/<token>` and `/elemental/registration/<token>` URLs, and `sig`, `signature`, `X-Amz-Signature`, `X-Amz-Credential`, `X-Amz-Security-Token`, `token` or `access_token` query parameters (8 or more characters, not masked) |
+| `kubeconfig-credential` | `client-key-data:` and `token:` values, in node files only |
+| `credential-key-value` | `password`, `passwd`, `pwd`, `secret`, `token` or `api_key`/`api-key` followed by `=` or `:` and a value of 8 or more characters. Not reported: masked values (`***`, `<redacted>`, `[REDACTED]`, any value containing `***` or `redacted`, for every kind), `${...}`, `$(...)`, placeholders such as `changeme` or `<your-password>`, object names and references, paths, URLs and plain words. |
+
+- Files are never modified. The result is `secret-scan.txt` at the bundle root, one line per finding: `file:line`, the kind and `length=<n>`, the length of the matched value. No part of the value, and no hash of it, is written. Entries inside node zips are shown as `nodes/<node>.zip!<path>`.
+- `/status` reports the number of findings as `SecretScanFindings`, so a client can warn before the bundle is downloaded. It is omitted when there are none, and without the scan.
+- Binary and compressed files are skipped. The scan is bounded: 3 minutes, 256 MiB per file and 8 GiB in total; the report header says how many files were skipped or not reached.
+- supportconfig archives (`scc_*.txz`) are compressed, so they are neither redacted nor scanned. The report lists each one as `# not scanned: supportconfig archive <path>`.
+- A finding means the value should be checked before the bundle is shared; it does not stop packaging.
 
 ## Node collection (agent)
 

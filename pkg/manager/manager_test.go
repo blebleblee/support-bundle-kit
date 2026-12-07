@@ -16,6 +16,11 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/rancher/support-bundle-kit/pkg/types"
+
+	"archive/zip"
+	"encoding/json"
+	"io"
+	"strings"
 )
 
 func TestParseToleration(t *testing.T) {
@@ -250,4 +255,75 @@ func TestParseTolerationEmptyKeyToleratesEverything(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, corev1.TolerationOpExists, all.Operator)
 	assert.Equal(t, corev1.TaintEffect(""), all.Effect, "empty effect tolerates every effect")
+}
+
+// readZipFile returns the content of the entry ending with suffix, or "".
+func readZipFile(t *testing.T, path, suffix string) (string, bool) {
+	t.Helper()
+	zr, err := zip.OpenReader(path)
+	require.NoError(t, err)
+	defer func() { _ = zr.Close() }()
+	for _, f := range zr.File {
+		if strings.HasSuffix(f.Name, suffix) {
+			rc, err := f.Open()
+			require.NoError(t, err)
+			b, _ := io.ReadAll(rc)
+			_ = rc.Close()
+			return string(b), true
+		}
+	}
+	return "", false
+}
+
+// Without --secret-scan, packaging writes no report and /status has no count.
+func TestPackagingWithoutSecretScan(t *testing.T) {
+	m, srv := newTestServer(t, "")
+	m.bundleFileName = "noscan.zip"
+	require.NoError(t, os.MkdirAll(filepath.Join(m.getWorkingDir(), "logs"), 0755))
+	planted := "gh" + "p_" + strings.Repeat("Ab3d", 9)
+	require.NoError(t, os.WriteFile(filepath.Join(m.getWorkingDir(), "logs", "app.log"), []byte(planted+"\n"), 0644))
+
+	require.NoError(t, m.phasePackaging())
+	_, found := readZipFile(t, filepath.Join(m.OutputDir, "noscan.zip"), "/secret-scan.txt")
+	assert.False(t, found)
+	log, _ := readZipFile(t, filepath.Join(m.OutputDir, "noscan.zip"), "/logs/app.log")
+	assert.Contains(t, log, planted, "the bundle is not changed")
+
+	resp := do(t, "GET", srv.URL+"/status", nil, nil)
+	var st map[string]interface{}
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&st))
+	assert.NotContains(t, st, "SecretScanFindings")
+}
+
+func TestPackagingWritesSecretScanReportAndStatus(t *testing.T) {
+	m, srv := newTestServer(t, "")
+	m.SecretScan = true
+	m.bundleFileName = "scan-test.zip"
+	require.NoError(t, os.MkdirAll(filepath.Join(m.getWorkingDir(), "logs"), 0755))
+	// assembled at run time: a GitHub-token-shaped value in a log
+	planted := "gh" + "p_" + strings.Repeat("Ab3d", 9)
+	require.NoError(t, os.WriteFile(filepath.Join(m.getWorkingDir(), "logs", "app.log"), []byte("x\nleaked "+planted+"\n"), 0644))
+
+	require.NoError(t, m.phasePackaging())
+
+	zr, err := zip.OpenReader(filepath.Join(m.OutputDir, "scan-test.zip"))
+	require.NoError(t, err)
+	defer func() { _ = zr.Close() }()
+	var report string
+	for _, f := range zr.File {
+		if strings.HasSuffix(f.Name, "/secret-scan.txt") {
+			rc, err := f.Open()
+			require.NoError(t, err)
+			b, _ := io.ReadAll(rc)
+			_ = rc.Close()
+			report = string(b)
+		}
+	}
+	assert.Contains(t, report, "logs/app.log:2\tgithub-token")
+	assert.NotContains(t, report, planted)
+
+	resp := do(t, "GET", srv.URL+"/status", nil, nil)
+	var st map[string]interface{}
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&st))
+	assert.EqualValues(t, 1, st["SecretScanFindings"])
 }

@@ -22,6 +22,7 @@ import (
 	"k8s.io/client-go/rest"
 
 	"github.com/rancher/support-bundle-kit/pkg/manager/client"
+	"github.com/rancher/support-bundle-kit/pkg/manager/secretscan"
 	"github.com/rancher/support-bundle-kit/pkg/types"
 	"github.com/rancher/support-bundle-kit/pkg/utils"
 )
@@ -80,6 +81,11 @@ type SupportBundleManager struct {
 	ListRequestTimeout  time.Duration
 	ListResourceTimeout time.Duration
 
+	// SecretScan reports credential-shaped strings left in the bundle
+	// (secret-scan.txt) before packaging.
+	SecretScan bool
+	// SecretScanOptions bound the scan before packaging (zero: defaults).
+	SecretScanOptions secretscan.Options
 	// ExcludeRancherCredentials also excludes the Rancher and Fleet resource
 	// types that hold credentials (RancherCredentialResources).
 	ExcludeRancherCredentials bool
@@ -476,7 +482,27 @@ func (m *SupportBundleManager) phaseCollectNodeBundles() error {
 }
 
 func (m *SupportBundleManager) phasePackaging() error {
+	if m.SecretScan {
+		m.scanSecrets()
+	}
 	return m.compressBundle()
+}
+
+// scanSecrets reports credential-shaped strings left in the bundle. It never
+// changes collected files and never fails packaging.
+func (m *SupportBundleManager) scanSecrets() {
+	res, err := secretscan.Scan(m.getWorkingDir(), m.SecretScanOptions)
+	if err != nil {
+		logrus.WithError(err).Warn("Secret scan did not complete")
+	}
+	if res == nil {
+		return
+	}
+	if err := secretscan.WriteReport(m.getWorkingDir(), res); err != nil {
+		logrus.WithError(err).Warn("Failed to write the secret scan report")
+	}
+	m.status.SetSecretScanFindings(len(res.Findings))
+	logrus.Infof("Secret scan: %d findings in %d files (%s)", len(res.Findings), res.FilesScanned, res.Duration)
 }
 
 func (m *SupportBundleManager) phaseDone() error {

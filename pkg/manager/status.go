@@ -32,6 +32,12 @@ func (s *ManagerStatus) SetProgress(progress int) {
 	s.Progress = progress
 }
 
+func (s *ManagerStatus) SetSecretScanFindings(n int) {
+	s.Lock()
+	defer s.Unlock()
+	s.SecretScanFindings = n
+}
+
 // AddNodeError records a short node collection problem for /status. Past
 // the cap the last entry says how many more there are.
 func (s *ManagerStatus) AddNodeError(message string) {
