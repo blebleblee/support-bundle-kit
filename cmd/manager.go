@@ -29,6 +29,7 @@ The manager collects following items:
 And it also waits for reports from support bundle agents. The reports contain:
 - Logs of each node.`,
 	Run: func(cmd *cobra.Command, args []string) {
+		sbm.AccessTokenFromFlag = cmd.Flags().Changed("access-token")
 		if err := sbm.Run(); err != nil {
 			fmt.Fprintf(os.Stderr, "%s\n", err.Error())
 			os.Exit(1)
@@ -61,6 +62,9 @@ func init() {
 	managerCmd.PersistentFlags().StringSliceVar(&sbm.BundleCollectors, "extra-collectors", getEnvStringSlice("SUPPORT_BUNDLE_EXTRA_COLLECTORS"), "Get extra resource for the specific components e.g., harvester")
 	managerCmd.PersistentFlags().StringVar(&sbm.Description, "description", os.Getenv("SUPPORT_BUNDLE_DESCRIPTION"), "The support bundle description")
 	managerCmd.PersistentFlags().StringVar(&sbm.IssueURL, "issue-url", os.Getenv("SUPPORT_BUNDLE_ISSUE_URL"), "The support bundle issue url")
+	managerCmd.PersistentFlags().StringVar(&sbm.AccessToken, "access-token", os.Getenv(manager.AccessTokenEnv), "Optional per-run token required to read the status, download the bundle and upload node bundles (header X-Support-Bundle-Token or query parameter token). Prefer the environment variable: a flag value is visible in the process list")
+	managerCmd.PersistentFlags().Int64Var(&sbm.NodeBundleMaxBytes, "node-bundle-max-bytes", getEnvInt64("SUPPORT_BUNDLE_NODE_BUNDLE_MAX_BYTES"), "Largest accepted node bundle upload in bytes (0: no limit)")
+	managerCmd.PersistentFlags().Int64Var(&sbm.NodeUploadBudgetBytes, "node-upload-budget-bytes", getEnvInt64("SUPPORT_BUNDLE_NODE_UPLOAD_BUDGET_BYTES"), "Largest total of all accepted node bundle uploads in bytes (0: no limit)")
 	managerCmd.PersistentFlags().DurationVar(&sbm.ListRequestTimeout, "list-request-timeout", parseDurationString(os.Getenv("SUPPORT_BUNDLE_LIST_REQUEST_TIMEOUT")), "Time limit for one list request (one page) of the cluster collection (0: no limit)")
 	managerCmd.PersistentFlags().DurationVar(&sbm.ListResourceTimeout, "list-resource-timeout", parseDurationString(os.Getenv("SUPPORT_BUNDLE_LIST_RESOURCE_TIMEOUT")), "Time limit for all pages of one resource (0: no limit)")
 	managerCmd.PersistentFlags().DurationVar(&sbm.PodLogTimeout, "pod-log-timeout", parseDurationString(os.Getenv("SUPPORT_BUNDLE_POD_LOG_TIMEOUT")), "Time limit for collecting all pod logs (0: no limit)")

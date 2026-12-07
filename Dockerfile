@@ -12,6 +12,9 @@ RUN zypper -n install ca-certificates awk lsb-release rsync docker containerd
 # Install golangci-lint
 RUN curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh | sh -s -- -b "$(go env GOPATH)/bin" $GOLANGCI_LINT_VERSION
 
+# zip for the tests of the node agent's entry script (node bundles).
+RUN zypper -n install zip
+
 # ---- base ----
 FROM builder AS base
 WORKDIR /go/src/github.com/rancher/support-bundle-kit

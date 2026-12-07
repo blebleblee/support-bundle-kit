@@ -185,6 +185,28 @@ func TestRunAllPhases(t *testing.T) {
 	}
 }
 
+func TestCompressBundle(t *testing.T) {
+	tempDir := t.TempDir()
+	bundleFileName := "supportbundle_test_2026-12-01.zip"
+
+	m := &SupportBundleManager{
+		OutputDir:      tempDir,
+		bundleFileName: bundleFileName,
+	}
+
+	// Create working dir
+	workingDir := m.getWorkingDir()
+	require.NoError(t, os.MkdirAll(workingDir, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(workingDir, "sample.txt"), []byte("sample bundle file"), 0644))
+
+	err := m.compressBundle()
+	require.NoError(t, err)
+
+	// Verify the original bundle file exists
+	assert.FileExists(t, m.getBundlefile())
+
+}
+
 func TestHttpServerBundleEndpoints(t *testing.T) {
 	tempDir := t.TempDir()
 	bundleFileName := "supportbundle_test.zip"

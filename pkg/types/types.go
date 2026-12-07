@@ -38,6 +38,8 @@ const (
 )
 
 type ManagerStatus struct {
+	// BundleName lets a client verify it is talking to its own run.
+	BundleName   string
 	Phase        ManagerPhase
 	Error        bool
 	ErrorMessage string
@@ -45,7 +47,7 @@ type ManagerStatus struct {
 	FileName     string
 	FileSize     int64
 	// NodeErrors are short messages about node data missing from the bundle
-	// (agents not started, nodes timed out); the full list
+	// (agents not started, nodes timed out, uploads rejected); the full list
 	// is in bundleGenerationError.log. Omitted when empty, so older clients
 	// see the same JSON as before. At most MaxStatusNodeErrors entries.
 	NodeErrors []string `json:",omitempty"`

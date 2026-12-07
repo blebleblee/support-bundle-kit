@@ -50,6 +50,18 @@ type SupportBundleManager struct {
 	ExcludeResourceList []string
 	BundleCollectors    []string
 	SpecifyCollector    string
+	// AccessToken, when set, is required for /bundle and /nodes requests
+	// and is handed to the agents for their uploads.
+	AccessToken string
+	// AccessTokenFromFlag is set when --access-token was given on the
+	// command line. The agents then get the literal value: a Secret the
+	// manager's pod references may hold another one.
+	AccessTokenFromFlag bool
+	// NodeBundleMaxBytes limits one uploaded node bundle (0: no limit).
+	NodeBundleMaxBytes int64
+	// NodeUploadBudgetBytes limits all accepted node bundles together
+	// (0: no limit).
+	NodeUploadBudgetBytes int64
 	// PodLogTimeout bounds the whole pod log collection (0: no limit).
 	PodLogTimeout time.Duration
 	// PodLogStreamTimeout bounds a single container log (0: no limit).
@@ -100,6 +112,10 @@ type SupportBundleManager struct {
 	// pending node check in tests.
 	nodeAPIOverride   agentNodeAPI
 	checkPendingNodes func(pending []string) map[string]string
+
+	uploadLock    sync.Mutex
+	uploadedBytes int64
+	uploadSizes   map[string]int64
 }
 
 // DefaultExcludeResources are never collected.
@@ -217,6 +233,10 @@ func (m *SupportBundleManager) Run() error {
 			m.phaseDone,
 		},
 	}
+
+	m.status.Lock()
+	m.status.BundleName = m.BundleName
+	m.status.Unlock()
 
 	m.runAllPhases(requiredPhases, optionalPhases, postPhases)
 

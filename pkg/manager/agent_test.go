@@ -12,6 +12,14 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 )
 
+func agentEnv(ds *appsv1.DaemonSet) map[string]string {
+	env := map[string]string{}
+	for _, e := range ds.Spec.Template.Spec.Containers[0].Env {
+		env[e.Name] = e.Value
+	}
+	return env
+}
+
 // upstreamAgentDaemonSet is the agent DaemonSet as the manager built it
 // before the opt-in options existed.
 func upstreamAgentDaemonSet(bundle, ns, image, managerURL, collector, pullPolicy string, owner *corev1.Pod) *appsv1.DaemonSet {
@@ -92,6 +100,28 @@ func TestBuildDaemonSetLonghorn(t *testing.T) {
 	c.Env = append(c.Env, corev1.EnvVar{Name: "LONGHORN_LOG_PATH", Value: "/var/log/longhorn"})
 	want.Spec.Template.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "my-registry-secret"}}
 	assert.Equal(t, want, got)
+}
+
+// Each optional agent variable is set by its option only.
+func TestBuildDaemonSetOptionalEnv(t *testing.T) {
+	cases := map[string]struct {
+		sbm  *SupportBundleManager
+		want map[string]string
+	}{
+		"none":  {&SupportBundleManager{}, map[string]string{}},
+		"token": {&SupportBundleManager{AccessToken: "tok"}, map[string]string{AccessTokenEnv: "tok"}},
+	}
+	base := map[string]bool{"SUPPORT_BUNDLE_HOST_PATH": true, "SUPPORT_BUNDLE_NODE_NAME": true, "SUPPORT_BUNDLE_MANAGER_URL": true, "SUPPORT_BUNDLE_COLLECTOR": true}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("LONGHORN_LOG_PATH", "")
+			env := agentEnv((&AgentDaemonSet{sbm: tc.sbm}).buildDaemonSet("img", "http://m", nil))
+			for k := range base {
+				delete(env, k)
+			}
+			assert.Equal(t, tc.want, env)
+		})
+	}
 }
 
 func TestBuildDaemonSetHardened(t *testing.T) {

@@ -240,6 +240,7 @@ func (a *AgentDaemonSet) buildDaemonSet(image string, managerURL string, manager
 	if a.sbm.SpecifyCollector == "longhorn" {
 		a.prepareDaemonSetForLonghorn(daemonSet)
 	}
+	a.addOptionalEnv(daemonSet, managerPod)
 	if a.sbm.AgentHardened {
 		a.harden(daemonSet)
 	}
@@ -260,6 +261,16 @@ func (a *AgentDaemonSet) prepareDaemonSetForLonghorn(daemonSet *appsv1.DaemonSet
 		Name:  "LONGHORN_LOG_PATH",
 		Value: os.Getenv("LONGHORN_LOG_PATH"),
 	})
+}
+
+// addOptionalEnv passes the opt-in settings to the agents. Each variable is
+// only set when its option is on, so a default run has the same agent spec
+// as before these options existed.
+func (a *AgentDaemonSet) addOptionalEnv(daemonSet *appsv1.DaemonSet, managerPod *corev1.Pod) {
+	c := &daemonSet.Spec.Template.Spec.Containers[0]
+	if a.sbm.AccessToken != "" {
+		c.Env = append(c.Env, agentAccessTokenEnv(managerPod, a.sbm.AccessToken, a.sbm.AccessTokenFromFlag))
+	}
 }
 
 // harden applies the hardened agent pod spec (--agent-hardened): no API
@@ -288,6 +299,42 @@ func (a *AgentDaemonSet) harden(daemonSet *appsv1.DaemonSet) {
 }
 
 var noAutomount = false
+
+// AccessTokenEnv carries the per-run access token to the manager and agents.
+const AccessTokenEnv = "SUPPORT_BUNDLE_ACCESS_TOKEN"
+
+// agentAccessTokenEnv returns the agents' access token variable. When the
+// manager reads the token from a Secret (env valueFrom.secretKeyRef in its
+// own pod), the agents read the same Secret, so the token never appears in
+// the DaemonSet spec. The literal value is used when --access-token was
+// given (fromFlag: the Secret may hold another value), when there is no
+// manager pod or no such Secret, and when containers of the pod reference
+// different Secrets (the manager's own container cannot be told apart).
+func agentAccessTokenEnv(managerPod *corev1.Pod, token string, fromFlag bool) corev1.EnvVar {
+	literal := corev1.EnvVar{Name: AccessTokenEnv, Value: token}
+	if fromFlag || managerPod == nil {
+		return literal
+	}
+	var ref *corev1.SecretKeySelector
+	for _, c := range managerPod.Spec.Containers {
+		for _, e := range c.Env {
+			if e.Name != AccessTokenEnv {
+				continue
+			}
+			if e.ValueFrom == nil || e.ValueFrom.SecretKeyRef == nil {
+				return literal
+			}
+			if ref != nil && (ref.Name != e.ValueFrom.SecretKeyRef.Name || ref.Key != e.ValueFrom.SecretKeyRef.Key) {
+				return literal
+			}
+			ref = e.ValueFrom.SecretKeyRef
+		}
+	}
+	if ref == nil {
+		return literal
+	}
+	return corev1.EnvVar{Name: AccessTokenEnv, ValueFrom: &corev1.EnvVarSource{SecretKeyRef: ref.DeepCopy()}}
+}
 
 // agentMemoryRequest is what the agent asks the scheduler for.
 const agentMemoryRequest = "64Mi"
