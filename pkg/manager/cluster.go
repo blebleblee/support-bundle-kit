@@ -81,7 +81,7 @@ func (c *Cluster) GenerateClusterBundle(bundleDir string) (string, error) {
 	yamlsDir := filepath.Join(bundleDir, "yamls")
 	var modules []interface{}
 	for _, moduleName := range c.sbm.BundleCollectors {
-		module := collectors.InitModuleCollector(moduleName, yamlsDir, c.sbm.Namespaces, c.sbm.discovery, c.matchesExcludeResources, encodeToYAMLFile, errLog)
+		module := collectors.InitModuleCollector(moduleName, yamlsDir, c.sbm.Namespaces, c.sbm.discovery, c.matchesExcludeResources, encodeToYAMLFile, errLog, c.sbm.Redact)
 		modules = append(modules, module)
 	}
 	collectors.GetAllSupportBundleYAMLs(modules)
@@ -327,7 +327,7 @@ func (c *Cluster) generateSupportBundleLogs(logsDir string, errLog io.Writer) {
 		ctx, cancel = context.WithTimeout(c.sbm.context, c.sbm.PodLogTimeout)
 	}
 	defer cancel()
-	settings := podLogSettings{streamTimeout: c.sbm.PodLogStreamTimeout}
+	settings := podLogSettings{streamTimeout: c.sbm.PodLogStreamTimeout, redact: c.sbm.Redact}
 	runPodLogJobs(ctx, jobs, PodLogWorkers, func(ctx context.Context, j podLogJob) {
 		req := c.sbm.k8s.GetPodContainerLogRequest(j.namespace, j.pod, j.container)
 		if j.previous {
@@ -342,6 +342,8 @@ type podLogSettings struct {
 	// streamTimeout bounds one log (0: no limit), so a kubelet that accepts
 	// the connection and then hangs cannot stall the whole cluster phase.
 	streamTimeout time.Duration
+	// redact masks credentials in the log lines.
+	redact bool
 }
 
 func getLogToFile(podDir, podName, containerName string, req *rest.Request, sbmContext context.Context, errLog io.Writer, previousLog bool, settings podLogSettings) {
@@ -366,11 +368,11 @@ func getLogToFile(podDir, podName, containerName string, req *rest.Request, sbmC
 		return
 	}
 	logrus.Debugf("Prepare to log to file: %s", logFileName)
-	streamLogToFile(stream, logFileName, errLog)
+	streamLogToFile(stream, logFileName, errLog, settings.redact)
 	_ = stream.Close()
 }
 
-func streamLogToFile(logStream io.ReadCloser, path string, errLog io.Writer) {
+func streamLogToFile(logStream io.ReadCloser, path string, errLog io.Writer, redact bool) {
 	var err error
 	defer func() {
 		if err != nil {
@@ -388,5 +390,11 @@ func streamLogToFile(logStream io.ReadCloser, path string, errLog io.Writer) {
 	defer func() {
 		_ = f.Close()
 	}()
-	_, err = io.Copy(f, logStream)
+	if !redact {
+		_, err = io.Copy(f, logStream)
+		return
+	}
+	// Logs go through the same line masks as free text in objects:
+	// credentials in env-style assignments, flags, URLs and auth headers.
+	_, err = collectors.CopyMasked(f, logStream)
 }

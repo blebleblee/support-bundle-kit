@@ -78,6 +78,7 @@ func init() {
 	managerCmd.PersistentFlags().Int64Var(&sbm.PodLogTailLines, "pod-log-tail-lines", getEnvInt64("SUPPORT_BUNDLE_POD_LOG_TAIL_LINES"), "Collect only the newest lines of a container log (0: all lines)")
 	managerCmd.PersistentFlags().BoolVar(&sbm.SkipUnreadyNodePods, "skip-unready-node-pods", getEnvBool("SUPPORT_BUNDLE_SKIP_UNREADY_NODE_PODS"), "Do not collect the logs of pods on nodes that are not Ready")
 	managerCmd.PersistentFlags().BoolVar(&sbm.InitContainerLogs, "init-container-logs", getEnvBool("SUPPORT_BUNDLE_INIT_CONTAINER_LOGS"), "Collect the logs of init containers too")
+	managerCmd.PersistentFlags().BoolVar(&sbm.Redact, "redact", getEnvBool("SUPPORT_BUNDLE_REDACT"), "Mask credentials in collected objects and pod logs, and have the node agents mask host configs and logs")
 	managerCmd.PersistentFlags().BoolVar(&sbm.SecretScan, "secret-scan", getEnvBool("SUPPORT_BUNDLE_SECRET_SCAN"), "Scan the bundle for credential-shaped strings before packaging and report them in secret-scan.txt")
 	managerCmd.PersistentFlags().BoolVar(&sbm.ExcludeRancherCredentials, "exclude-rancher-credentials", getEnvBool("SUPPORT_BUNDLE_EXCLUDE_RANCHER_CREDENTIALS"), "Do not collect the Rancher and Fleet resource types that hold credentials (tokens, auth configs, ...)")
 	managerCmd.PersistentFlags().BoolVar(&sbm.AgentHardened, "agent-hardened", getEnvBool("SUPPORT_BUNDLE_AGENT_HARDENED"), "Hardened agent pods: no API token, read-only host mount, SELinux type spc_t, memory and disk limits, bounded working directory")

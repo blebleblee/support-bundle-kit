@@ -1,11 +1,12 @@
-# Manager options and exclusions
+# Manager options, exclusions and redaction
 
-This page describes the manager's opt-in options for collecting from any Kubernetes cluster: what they collect and exclude. **Every option is off by default**: a manager started without them (Harvester's controller, Longhorn, the sample manifest) collects, names and lays out its bundle as before. Each option can be set as a flag or as an environment variable; the flag wins.
+This page describes the manager's opt-in options for collecting from any Kubernetes cluster: what they collect, exclude and mask. **Every option is off by default**: a manager started without them (Harvester's controller, Longhorn, the sample manifest) collects, names and lays out its bundle as before. Each option can be set as a flag or as an environment variable; the flag wins.
 
 ## Options
 
 | Flag | Environment variable | Default | Effect |
 |---|---|---|---|
+| `--redact` | `SUPPORT_BUNDLE_REDACT=true` | off | Masks credentials in collected objects and container logs. See [Redaction](#redaction-of-collected-objects-redact). |
 | `--secret-scan` | `SUPPORT_BUNDLE_SECRET_SCAN=true` | off | Scans the bundle before packaging and writes `secret-scan.txt`. See [Secret scan](#secret-scan-report-secret-scan). |
 | `--exclude-rancher-credentials` | `SUPPORT_BUNDLE_EXCLUDE_RANCHER_CREDENTIALS=true` | off | Also excludes the Rancher and Fleet types that hold credentials. See [Exclusions](#exclusions). |
 | `--agent-hardened` | `SUPPORT_BUNDLE_AGENT_HARDENED=true` | off | Read-only host mount, SELinux `spc_t`, no ServiceAccount token, bounded memory and disk for the agents. |
@@ -49,7 +50,7 @@ With `--exclude-rancher-credentials` these are excluded as well:
 | `fleet.cattle.io` | `contents`, `clusterregistrationtokens` | rendered manifests, often containing Secrets; agent registration tokens |
 | `ext.cattle.io` | `tokens`, `kubeconfigs`, `cloudcredentials`, `passwordchangerequests` | Rancher tokens, kubeconfigs, cloud credentials and password change requests. `cloudcredentials` is excluded defensively: an exclusion of a resource the cluster does not serve has no effect. |
 
-The list was checked against the `management.cattle.io`, `fleet.cattle.io`, `ext.cattle.io`, `provisioning.cattle.io`, `rke.cattle.io` and `rke-machine-config.cattle.io` resources of Rancher 2.16. The other kinds keep their secrets in Secrets or hold only references. Clients that must also run against older manager images, which do not have the flag, should pass the types with `--exclude-resources`.
+The list was checked against the `management.cattle.io`, `fleet.cattle.io`, `ext.cattle.io`, `provisioning.cattle.io`, `rke.cattle.io` and `rke-machine-config.cattle.io` resources of Rancher 2.16. The other kinds keep their secrets in Secrets or hold only references; inline credential fields they may have are masked with `--redact`. Clients that must also run against older manager images, which do not have the flag, should pass the types with `--exclude-resources`.
 
 ### Events
 
@@ -72,15 +73,61 @@ The list was checked against the `management.cattle.io`, `fleet.cattle.io`, `ext
 - Log errors (an unreachable kubelet, a removed container) are written to `bundleGenerationError.log` as plain messages; the `BUG:` prefix is kept only for internal errors.
 - Logs are fetched by 4 workers. `--pod-log-limit-bytes`, `--pod-log-tail-lines`, `--pod-log-stream-timeout` and `--pod-log-timeout` bound each log and the whole phase, so a hanging kubelet cannot stall the collection.
 - With `--skip-unready-node-pods`, pods on nodes that are not Ready are skipped.
+- With `--redact`, logs are masked line by line while they are written, with the same line masks as free text in objects (see [Free text](#free-text-commands-configmap-data-logs)). Memory stays bounded by one line (1 MiB; longer lines are masked in pieces, cut at a blank, `,`, `;`, `&` or a closing quote so a `key=value` near the cut is masked whole; a cut never splits a PEM marker, and a private key that one piece opens is masked in the next pieces up to its END marker). Without it, logs are copied as they are.
 
 ### Known limitations
 
 - **Log size cap:** the kubelet applies `limitBytes` from the start of the selected lines. When the newest `--pod-log-tail-lines` lines are larger than `--pod-log-limit-bytes`, the end of the log is cut off.
 - **Read-only host mount** (`--agent-hardened`): the host mount is recursively read-only only where the runtime supports it (Kubernetes 1.30+ with a recent containerd). Elsewhere, mounts below `/` on the host (e.g. `/var`) stay writable in the agent. The collectors do not write to the host, except supportconfig.
 
+## Redaction of collected objects (`--redact`)
+
+With `--redact`, every collected object goes through these steps before it is written:
+
+1. **Credential-named fields:** string values whose key ends (case-insensitively, ignoring `-`, `_` and `.`) in `password`, `passwd`, `pwd`, `token`, `secret`, `secretKey`, `secretAccessKey`, `accessKey`, `privateKey`, `apiKey`, `credential`, `credentials`, `passphrase`, `accountKey`, `encryptionKey`, `connectionString`, `cloudConfig`, `cloudInit`, `htpasswd`, `dockerconfigjson`, `dockercfg`, `clientKeyData`, `userData`, `userDataBase64`, `additionalManifest`, `kubeconfigContent`, `kubeconfig`, `sshKey`, `rootPass`, `authEncodedJson` or `cloudProviderConfig`, or that end in `_PASS`/`-pass`, are replaced with `***`. Keys containing `password`, `passwd` or `passphrase` anywhere match too, unless they end in a setting-like suffix (`passwordPolicy`, `passwordMinLength`, `...TTL`, `...File`, `...Path`, `...Enabled`, ...). This applies at any depth, in maps and lists, except inside `labels`.
+   - Keys that only name or reference a secret are kept: keys ending in `name`, `ref`, `namespace`, `names` or `refs`, e.g. `secretName`, `tokenSecretRef`, `credentialsNamespace`.
+   - For keys ending in `secret`, `credential`, `kubeconfig`, `cloudConfig` or `cloudProviderConfig`, a value that looks like a reference is kept: a Kubernetes object name (optionally `namespace:name` or `namespace/name`) or a file path, e.g. `credentialSecret: cattle-global-data:cc-abcde`, `kubeConfigSecret: my-cluster-kubeconfig`, `--kubeconfig=/etc/rancher/rke2/rke2.yaml`. Anything else, including random-looking strings, is masked.
+   - Empty values and non-string values (e.g. `automountServiceAccountToken: true`) are kept.
+   - **Environment variables:** in any `{name, value}` entry (container `env`), the value is masked when the name is credential-like, e.g. `AWS_SECRET_ACCESS_KEY`.
+   - **Command lines:** in `args` and `command` lists, `--<credential-flag>=value` and the item following a bare `--<credential-flag>` are masked, as are the values of credential keys in `--set`/`--set-string`/`--set-file`/`--set-json`/`--set-literal` pairs (`auth.password=***`; other values such as `global.systemDefaultRegistry=` or `replicas=3` are kept, with URL credentials masked), e.g. in helm-controller Job args. Flags that name a Secret (`--dynamic-serving-ca-secret-name=serving-ca`, `...-secret-ref`) are references and are kept.
+   - **Not credentials:** booleans (`true`, `false`, `yes`, `no`, `on`, `off`) and numbers of up to 3 digits are kept under any key (`management.cattle.io/no-default-sa-token: "true"`). The NodeDriver/KontainerDriver annotations `passwordFields`, `privateCredentialFields`, `publicCredentialFields`, `optionalCredentialFields`, `file-to-field-aliases` and `ui-field-hints` list field names, not values, and are kept as they are.
+   - **URLs:** credentials embedded in any string value (`scheme://user:pass@host`) become `scheme://***:***@host`.
+   - **Free text:** every string value, line by line, goes through the free-text masks below. This covers shell commands in `command`/`args` (`sh -c "export AWS_SECRET_ACCESS_KEY=..."`), ConfigMap `data` and other multi-line values (`password: x` in an embedded `application.yaml`, a `token:` in an embedded kubeconfig), and annotations.
+2. **Payload fields:** fields of these kinds can embed credentials and are removed or masked:
+   - `helm.cattle.io` HelmChart `spec.valuesContent` and `spec.set`, and HelmChartConfig `spec.valuesContent`;
+   - `fleet.cattle.io` Bundle `spec.resources`;
+   - `fleet.cattle.io` BundleDeployment `spec.options.helm.values` and `spec.stagedOptions.helm.values`;
+   - `catalog.cattle.io` App `spec.values` and `spec.chart.values` (removed), and `spec.info.notes` (replaced with `***`: chart notes often print generated passwords in prose);
+   - `fleet.cattle.io` Bundle `spec.helm.values` and `spec.targets[].helm.values`, and HelmOp `spec.helm.values`.
+3. **`kubectl.kubernetes.io/last-applied-configuration`:** the annotation is parsed and redacted with the same rules. If it cannot be parsed, it is replaced with `***`.
+   - Wrangler's `objectset.rio.cattle.io/applied` annotation (gzip + base64 of the applied objects) is replaced with `***`, and so is any other annotation value that is gzip + base64 encoded, since its content cannot be inspected.
+4. **Secrets:** if Secrets are collected despite the default exclusion (for example with a custom collector module), the existing filter still drops the known sensitive data keys, such as the `plan` of Rancher machine-plan Secrets.
+
+The bundle format is otherwise unchanged. Null and empty values are still written as `"null"` for the simulator. Empty label, annotation and `data` values (e.g. `node-role.kubernetes.io/control-plane: ""`) are kept, and so are large integers, the core API group `""` in RBAC rules and escaped quotes. CustomResourceDefinitions keep `""` values as they are: a schema's `default: ""` (cert-manager's `imagePullSecrets` list-map key) written as `"null"` was dropped by the simulator, which then rejected the CRD. For bundles written before, the simulator gives a list-map key that is neither required nor defaulted the zero value of its type as default, and a CRD that is still rejected is loaded with a permissive schema (annotation `sim.harvesterhci.io/schema-relaxed`, listed in the failed objects with the original error).
+
+> **Note: `userData` and `userDataBase64` are masked.**
+> With `--redact`, any string field named `userData` or `userDataBase64` (or ending in either) is written as `***`. This includes inline cloud-init in KubeVirt VirtualMachines (`spec.template.spec.volumes[].cloudInitNoCloud.userData` and `cloudInitConfigDrive.userData`) and in Harvester VM templates. Cloud-init often holds passwords, SSH keys and registration tokens.
+> `userDataBase64` is the base64 form of the same cloud-init, e.g. `cloudInitNoCloud.userDataBase64`.
+> `networkData` is not masked. References such as `userDataSecretRef` are kept.
+> If a support case needs the cloud-init content, ask the customer for it separately.
+
+### Free text (commands, ConfigMap data, logs)
+
+The same line masks are used for string values of collected objects, and for collected container logs:
+
+- private keys: the body of every `-----BEGIN ... PRIVATE KEY-----` block, whether it is on one line, JSON-escaped (`\n`) or spread over lines (a YAML `key: |` block, or log lines that each start with a timestamp, a CRI `stdout F ` stream tag, a syslog prefix and/or a klog header `I1205 10:00:00.000000  1 x.go:1] `); the BEGIN and END lines are kept and each body line becomes `***` after its prefix and indentation. No line is removed; after a BEGIN line, base64-looking lines are masked until the END line or the first line that is no key body, with no line limit;
+- `KEY=value`, `key=value`, `key: value` and `"key":"value"` where the key is a credential key as above (also `auth`, `sshKeyContents`, `customData`), e.g. `AWS_SECRET_ACCESS_KEY=...`, `DB_PASS=...`, `password=...`, `"token":"..."`. Quoted values (`"..."`, `'...'`, JSON-escaped `\"...\"`) are masked up to the closing quote. A pair nested in the value of another key is found too: `--from-literal=password=x`, `--env=NPM_TOKEN=x`, `--set=auth.password=x`, `JAVA_OPTS=-Dspring.datasource.password=x`;
+- `--<flag>=value` and `--<flag> value` where the flag name contains `token`, `secret`, `password`/`passwd`, `api-key`, `access-key` or `credential`;
+- URL credentials (`scheme://user:pass@`, `redis://:pass@`), the token of Rancher import URLs (`/v3/import/***_c-xxxxx.yaml`) and Elemental registration URLs, and the query parameters `sig`, `signature`, `X-Amz-Signature`, `X-Amz-Credential`, `X-Amz-Security-Token`, `token` and `access_token`;
+- `Authorization: Bearer|Basic <value>`;
+- credentials recognisable by their shape alone, wherever they appear: Rancher API and kubeconfig tokens (`token-xxxxx:***`, `kubeconfig-u-xxxxx:***`), JWTs (ServiceAccount tokens included) and AWS access key IDs (`AKIA...`/`ASIA...`, except the documented `...EXAMPLE` key);
+- `curl -u user:pass` (the password), `mysql -pPASS`, `sshpass -p PASS`, and `user:password` items of `chpasswd` input (a line that runs `chpasswd`, or the lines of a cloud-init `chpasswd:` block).
+
+Kept: absolute paths (`--token-auth-file=/etc/tokens.csv`, `--image-credential-provider-config=/etc/...`), references for reference-capable keys, `${VAR}`, `$(cmd)` and `$VAR`, values already masked, plain numbers and Go durations of flags (`--token-ttl=24h0m0s`, `--authentication-token-webhook-cache-ttl=2m0s`), `none`, docker port mappings (`-p3306:3306`), and quoted object names in error messages after a token or secret key (`failed to fetch token: "default" not found`; never after a password-class key: `password: "***" is invalid`); `auth` keeps only `none`, `basic`, `bearer`, `true`, `false`, `required`, `optional` and error words (`auth: server returned 401` becomes `auth: *** returned 401`). Keys such as `secretName`, `tokenTTL`, `passwordPolicy` or `checksum/secret` are not credential keys. Error messages are kept: an unquoted `key: value` whose value is an error word (`token: Unauthorized`, `password: invalid`, `credentials: exit status 1`), and `Basic`/`Bearer` followed by a plain word (`Basic authentication`, x509 `Basic Constraints`) unless the line sets an `Authorization` header. Masking is per line (except private keys and chpasswd blocks): a credential split over lines, or under a key with an unusual name, is left to the secret scan.
+
 ## Secret scan report (`--secret-scan`)
 
-A credential can end up in a bundle in many places (an object field, a log line, a ConfigMap value, a node file). With `--secret-scan`, before packaging the manager scans every text file of the bundle, including the files inside the node zips, for well-known credential shapes:
+Redaction works on known field names, so a credential in an unexpected place (a log line, a ConfigMap value, a node file) can still end up in a bundle. With `--secret-scan`, before packaging the manager scans every text file of the bundle, including the files inside the node zips, for well-known credential shapes:
 
 | Kind | Shape |
 |---|---|
@@ -105,7 +152,7 @@ A credential can end up in a bundle in many places (an object field, a log line,
 
 ## Node collection (agent)
 
-By default the agent DaemonSet has the same spec as before: an agent on every node matching the node selector, which runs one collector chosen by the node's OS ID (`SUPPORT_BUNDLE_COLLECTOR`, else `collector-<os-id>`, with the SLES and SLE Micro IDs mapped to `collector-sle-micro-rancher`). The manager waits for the bundles of the Ready nodes with an available network; the others are listed in `NodeErrors`. If some agent pods are still not scheduled after 5 minutes, the collection continues with the nodes that have one. With `SUPPORT_BUNDLE_COLLECTOR=longhorn`, `collector-longhorn` writes the same files as before.
+By default the agent DaemonSet has the same spec as before: an agent on every node matching the node selector, which runs one collector chosen by the node's OS ID (`SUPPORT_BUNDLE_COLLECTOR`, else `collector-<os-id>`, with the SLES and SLE Micro IDs mapped to `collector-sle-micro-rancher`). The manager waits for the bundles of the Ready nodes with an available network; the others are listed in `NodeErrors`. If some agent pods are still not scheduled after 5 minutes, the collection continues with the nodes that have one. With `SUPPORT_BUNDLE_COLLECTOR=longhorn`, `collector-longhorn` writes the same files as before (see below for its masking with `--redact`).
 
 ### `--agent-hardened`
 

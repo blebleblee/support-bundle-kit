@@ -11,6 +11,10 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"bytes"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
 
 	"context"
 	"sync"
@@ -129,6 +133,24 @@ func TestPreviousLogsOnlyForTerminatedInstances(t *testing.T) {
 	gone := fmt.Errorf(`previous terminated container "helm" in pod "helm-install-traefik-x" not found`)
 	assert.True(t, previousLogGone(gone))
 	assert.False(t, previousLogGone(fmt.Errorf("dial tcp 10.0.0.1:10250: i/o timeout")))
+}
+
+func TestContainerLogsMaskedOnlyWithRedact(t *testing.T) {
+	pw := "Pw" + "9x" + "Hunter"
+	in := "2026-12-01T10:00:00Z starting with DB_PASSWORD=" + pw + "\n2026-12-01T10:00:01Z ready\n"
+	for _, redact := range []bool{false, true} {
+		path := filepath.Join(t.TempDir(), "ns", "pod", "c.log")
+		var errLog bytes.Buffer
+		streamLogToFile(io.NopCloser(strings.NewReader(in)), path, &errLog, redact)
+		b, err := os.ReadFile(path)
+		require.NoError(t, err)
+		if redact {
+			assert.Equal(t, "2026-12-01T10:00:00Z starting with DB_PASSWORD=***\n2026-12-01T10:00:01Z ready\n", string(b))
+		} else {
+			assert.Equal(t, in, string(b), "without --redact the log is copied as it is")
+		}
+		assert.Empty(t, errLog.String())
+	}
 }
 
 func TestPodLogJobsSkipUnreadyAndUnscheduledPods(t *testing.T) {

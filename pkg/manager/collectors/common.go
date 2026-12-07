@@ -17,8 +17,11 @@ type moduleCollector interface {
 	toObj(b []byte, groupVersion, kind string, resources ...string) (interface{}, error)
 }
 
-func InitModuleCollector(moduleName string, yamlDir string, nameSpaces []string, discovery *client.DiscoveryClient, exclude client.ExcludeFilter, encodeFunc encodeToYAMLFile, errLog io.Writer) interface{} {
+// InitModuleCollector returns the collector module moduleName. With redact,
+// credentials in the collected objects are masked (see redactObject).
+func InitModuleCollector(moduleName string, yamlDir string, nameSpaces []string, discovery *client.DiscoveryClient, exclude client.ExcludeFilter, encodeFunc encodeToYAMLFile, errLog io.Writer, redact bool) interface{} {
 	common := NewCommonModule(discovery, encodeFunc, exclude, yamlDir, errLog)
+	common.redact = redact
 	switch strings.ToLower(moduleName) {
 	case "cluster":
 		return NewClusterModule(common, "Cluster")
@@ -45,6 +48,8 @@ type common struct {
 	exclude    client.ExcludeFilter
 	yamlsDir   string
 	errorLog   io.Writer
+	// redact masks credentials in the collected objects.
+	redact bool
 }
 
 func NewCommonModule(discovery *client.DiscoveryClient, encodeFunc encodeToYAMLFile, exclude client.ExcludeFilter, YamlsDir string, ErrorLog io.Writer) *common {
@@ -90,6 +95,10 @@ func (c common) toObjCommon(b []byte, groupVersion, kind string) (*gabs.Containe
 		if _, err = child.SetP(kind, "kind"); err != nil {
 			logrus.Error("Unable to set kind field.")
 			return nil, err
+		}
+
+		if item, ok := child.Data().(map[string]interface{}); ok && c.redact {
+			redactObject(item, groupVersion, kind)
 		}
 	}
 

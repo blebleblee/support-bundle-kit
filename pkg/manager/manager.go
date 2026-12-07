@@ -81,6 +81,9 @@ type SupportBundleManager struct {
 	ListRequestTimeout  time.Duration
 	ListResourceTimeout time.Duration
 
+	// Redact masks credentials in collected objects and pod logs, and has
+	// the agents mask host configs and logs.
+	Redact bool
 	// SecretScan reports credential-shaped strings left in the bundle
 	// (secret-scan.txt) before packaging.
 	SecretScan bool
