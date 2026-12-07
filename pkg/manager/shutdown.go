@@ -81,6 +81,7 @@ func (m *SupportBundleManager) afterStop() error {
 			namespace: m.PodNamespace,
 			bundle:    m.BundleName,
 			podName:   podName,
+			harvester: m.harvesterMode(),
 			done:      done,
 			now:       time.Now(),
 		})
@@ -93,6 +94,7 @@ func (m *SupportBundleManager) afterStop() error {
 
 type selfCleanupRun struct {
 	namespace, bundle, podName string
+	harvester                  bool
 	// done: the bundle was ready when the manager was stopped
 	done bool
 	now  time.Time
@@ -104,7 +106,7 @@ type selfCleanupRun struct {
 // ServiceAccount. It is enabled with --self-cleanup, for callers that may not
 // be around to clean up (a UI whose user closed the page). It only acts when
 //   - the namespace carries ManagedNamespaceLabel=true and this run's bundle
-//     label (never a system namespace), and
+//     label (never Harvester mode or a system namespace), and
 //   - the bundle was ready (the end of the run: deadline or deletion), or the
 //     Job's activeDeadlineSeconds expired. A pod stopped mid-run for another
 //     reason (node drain, eviction) leaves everything in place, so the Job
@@ -113,7 +115,7 @@ type selfCleanupRun struct {
 // NotFound and Forbidden count as done (Forbidden is logged). It returns
 // the deleted objects.
 func selfCleanup(ctx context.Context, cs kubernetes.Interface, run selfCleanupRun) []string {
-	if run.namespace == "" || run.bundle == "" || protectedNamespaces[run.namespace] {
+	if run.harvester || run.namespace == "" || run.bundle == "" || protectedNamespaces[run.namespace] {
 		return nil
 	}
 	ns, err := cs.CoreV1().Namespaces().Get(ctx, run.namespace, metav1.GetOptions{})

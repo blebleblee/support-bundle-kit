@@ -51,6 +51,7 @@ type SupportBundleManager struct {
 	ExcludeResourceList []string
 	BundleCollectors    []string
 	SpecifyCollector    string
+	NodeSupportconfig   bool
 	// AccessToken, when set, is required for /bundle and /nodes requests
 	// and is handed to the agents for their uploads.
 	AccessToken string
@@ -92,6 +93,11 @@ type SupportBundleManager struct {
 	// ExcludeRancherCredentials also excludes the Rancher and Fleet resource
 	// types that hold credentials (RancherCredentialResources).
 	ExcludeRancherCredentials bool
+	// NodeCollectors "auto" selects the node collectors by what the node
+	// runs instead of by its OS ID.
+	NodeCollectors string
+	// CollectorMode is "harvester" or "light" (empty: not set).
+	CollectorMode string
 	// AgentHardened applies the hardened agent pod spec.
 	AgentHardened bool
 	// NodeTargeting runs agents only on nodes that can run them, gives up
@@ -380,6 +386,10 @@ func (m *SupportBundleManager) setCollectionDefaults() {
 func (m *SupportBundleManager) phaseInit() error {
 	// Init default collector
 	m.setCollectionDefaults()
+	if err := m.validateOptions(); err != nil {
+		m.initErr = err
+		return err
+	}
 	if err := m.check(); err != nil {
 		m.initErr = err
 		return err

@@ -91,9 +91,14 @@ func TestSelfCleanupLeavesUnlabelledNamespaces(t *testing.T) {
 		assert.True(t, ns && cr && crb, name)
 	}
 
+	cs := fake.NewClientset(runObjects(managedLabels, nil)...)
 	r := baseRun(true)
+	r.harvester = true
+	assert.Empty(t, selfCleanup(context.Background(), cs, r), "never for Harvester")
+
+	r = baseRun(true)
 	r.namespace = "cattle-system"
-	cs := fake.NewClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "cattle-system", Labels: managedLabels}})
+	cs = fake.NewClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "cattle-system", Labels: managedLabels}})
 	assert.Empty(t, selfCleanup(context.Background(), cs, r), "never cattle-system")
 }
 

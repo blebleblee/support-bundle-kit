@@ -1,11 +1,79 @@
 #!/bin/bash -ux
+# Longhorn node collector. Runs with SUPPORT_BUNDLE_COLLECTOR=longhorn, and
+# with the manager's --node-collectors=auto on non-Harvester nodes that have
+# Longhorn logs.
+#
+# By default it writes the same files as it always did. With
+# SUPPORT_BUNDLE_NODE_COLLECTORS=auto it is bounded and read-only: every copy
+# is capped, only the newest syslog rotations are kept, and a log another
+# collector already wrote gets a -longhorn suffix. With
+# SUPPORT_BUNDLE_REDACT=true (the manager's --redact) the process list,
+# multipath.conf and the logs are masked (sbk-redact-lib.sh).
 
 source /tmp/common
 HOST_PATH=$1
 BUNDLE_DIR=$2
+mkdir -p "${BUNDLE_DIR}"
 
 # RKE2: Logs for the kubelet are save in rke2 agent log folder
 RKE2_KUBELET_LOG_PATH=${HOST_PATH}/var/lib/rancher/rke2/agent/logs/kubelet.log
+
+if [ "${SUPPORT_BUNDLE_NODE_COLLECTORS:-}" = "auto" ]; then
+    BOUNDED=1
+else
+    BOUNDED=""
+fi
+if [ "${SUPPORT_BUNDLE_REDACT:-false}" = "true" ]; then
+    REDACT=1
+else
+    REDACT=""
+fi
+
+if [ -n "$BOUNDED" ] || [ -n "$REDACT" ]; then
+    SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+    # shellcheck source=hack/sbk-redact-lib.sh
+    source "${SBK_REDACT_LIB:-$SCRIPT_DIR/sbk-redact-lib.sh}" 2>/dev/null \
+        || source /usr/bin/sbk-redact-lib.sh 2>/dev/null \
+        || true
+    if [ -n "$REDACT" ] && ! declare -F sbk_mask_log >/dev/null; then
+        # fail closed: nothing that could hold credentials is shipped
+        echo "[support-bundle] redaction library missing, not collecting process list, configs or logs" >&2
+        REDACT=missing
+    fi
+fi
+
+# Bounded mode: never copy more than this many bytes of a single log file
+# into the bundle, and keep this many rotated syslog/messages files per
+# pattern (newest first).
+LOG_CAP_BYTES=${LOG_CAP_BYTES:-104857600}
+SBK_LOG_CAP_BYTES=$LOG_CAP_BYTES
+ROTATIONS_KEPT=${ROTATIONS_KEPT:-3}
+JOURNALCTL=${JOURNALCTL:-"journalctl -o short-precise"}
+
+# write_new NAME: print NAME, or NAME with a -longhorn suffix when another
+# collector already wrote NAME (never overwrite its file).
+write_new() {
+    local name=$1
+    if [ -e "$name" ]; then
+        echo "${name%.log}-longhorn.log"
+    else
+        echo "$name"
+    fi
+}
+
+copy_log_capped() {
+    local src=$1 name
+    [ -f "$src" ] || return 0
+    name=$(basename "$src")
+    if declare -F sbk_copy_capped >/dev/null; then
+        sbk_copy_capped "$src" "./$(write_new "$name")"
+    else
+        case "$name" in
+            *.gz|*.xz|*.bz2|*.zst) ;;
+            *) tail -c "$LOG_CAP_BYTES" "$src" > "./$(write_new "$name")" ;;
+        esac
+    fi
+}
 
 function collect_proc_mounts(){
     cp ${HOST_PATH}/proc/mounts ./proc_mounts
@@ -13,12 +81,22 @@ function collect_proc_mounts(){
 
 function collect_multipath_config(){
     if [ -f ${HOST_PATH}/etc/multipath.conf ]; then
+        [ "$REDACT" = "missing" ] && return 0
         cp ${HOST_PATH}/etc/multipath.conf .
+        if [ -n "$REDACT" ]; then
+            sbk_mask_text multipath.conf || rm -f multipath.conf multipath.conf.sbkbak
+        fi
     fi
 }
 
 function collect_processes_info(){
-    ps auxw > ./processes_info
+    [ "$REDACT" = "missing" ] && return 0
+    if [ -n "$REDACT" ]; then
+        ps auxww > ./processes_info 2>/dev/null || true
+        sbk_mask_processes ./processes_info || rm -f ./processes_info
+    else
+        ps auxw > ./processes_info
+    fi
 }
 
 function collect_sysinfo(){
@@ -39,12 +117,27 @@ function collect_sysinfo(){
 }
 
 function collect_dmesg(){
+    if [ -n "$BOUNDED" ]; then
+        dmesg -HTx > "$(write_new dmesg.log)" 2>&1 || true
+        return 0
+    fi
     dmesg -HTx &> dmesg.log
 }
 
 function collect_syslog(){
     # Different Linux distributions use different syslog daemons, which store log messages in different locations.
     # The common locations are /var/log/syslog and /var/log/messages.
+    if [ -n "$BOUNDED" ]; then
+        # only the newest few rotations, each capped
+        local pattern f
+        for pattern in syslog messages; do
+            # shellcheck disable=SC2012
+            ls -1t "${HOST_PATH}"/var/log/${pattern}* 2>/dev/null | head -n "$ROTATIONS_KEPT" | while IFS= read -r f; do
+                copy_log_capped "$f"
+            done
+        done
+        return 0
+    fi
     cp ${HOST_PATH}/var/log/syslog* .
     cp ${HOST_PATH}/var/log/messages* .
 }
@@ -52,6 +145,16 @@ function collect_syslog(){
 function collect_kubelet_log(){
     # On Linux nodes that use systemd, the kubelet and container runtime write to journald by default.
     # ref. https://kubernetes.io/docs/concepts/cluster-administration/logging/#log-location-node
+    if [ -n "$BOUNDED" ]; then
+        # -r prints newest first, so head keeps the most recent entries.
+        # The journal goes to kubelet-journal.log: the RKE2 file log is
+        # kubelet.log, which collector-rke2 may already have written.
+        chroot "${HOST_PATH}" $JOURNALCTL -r -u kubelet 2>/dev/null | head -c "$LOG_CAP_BYTES" > "$(write_new kubelet-journal.log)" || true
+        chroot "${HOST_PATH}" $JOURNALCTL -r -u k3s.service 2>/dev/null | head -c "$LOG_CAP_BYTES" > "$(write_new k3s-service.log)" || true
+        chroot "${HOST_PATH}" $JOURNALCTL -r -u k3s-agent.service 2>/dev/null | head -c "$LOG_CAP_BYTES" > "$(write_new k3s-agent-service.log)" || true
+        copy_log_capped "${RKE2_KUBELET_LOG_PATH}"
+        return 0
+    fi
     chroot ${HOST_PATH} $JOURNALCTL -r -u kubelet > kubelet.log
 
     # For K3s cluster
@@ -64,7 +167,29 @@ function collect_kubelet_log(){
 }
 
 collect_longhorn_logs() {
-    if [[ -n $LONGHORN_LOG_PATH ]]; then
+    if [ -n "$BOUNDED" ]; then
+        # Only a log directory is ever read, flattened and capped.
+        # /var/lib/longhorn is the data path (replica .img files) and must
+        # never be copied: it can fill the node disk.
+        local target_path="${LONGHORN_LOG_PATH:-}" src_dir f
+        if [[ -z "$target_path" ]] && [ -d "${HOST_PATH}/var/log/longhorn" ]; then
+            target_path="/var/log/longhorn"
+        fi
+        if [[ -z "$target_path" ]]; then
+            echo "LONGHORN_LOG_PATH is not set and /var/log/longhorn does not exist. Skipping Longhorn log collection." >&2
+            return 0
+        fi
+        src_dir=$(join_paths "$HOST_PATH" "$target_path")
+        if [ -d "$src_dir" ]; then
+            find "$src_dir" -maxdepth 3 -type f -name '*.log*' 2>/dev/null | while IFS= read -r f; do
+                copy_log_capped "$f"
+            done
+        else
+            echo "Longhorn log directory not found: $src_dir" >&2
+        fi
+        return 0
+    fi
+    if [[ -n ${LONGHORN_LOG_PATH:-} ]]; then
         local src_dir
         src_dir=$(join_paths "$HOST_PATH" "$LONGHORN_LOG_PATH")
 
@@ -85,6 +210,21 @@ join_paths() {
     printf "%s/%s\n" "${base%/}" "${sub#/}"
 }
 
+# mask_collected_logs masks every log collected (recursively: the Longhorn
+# log directory keeps its tree by default). Compressed rotations cannot be
+# masked line by line and are removed.
+mask_collected_logs() {
+    [ -n "$REDACT" ] || return 0
+    if [ "$REDACT" = "missing" ]; then
+        find . -type f -exec rm -f {} + 2>/dev/null
+        return 0
+    fi
+    local d
+    find . -type d 2>/dev/null | while IFS= read -r d; do
+        sbk_mask_logs "$d" || true
+    done
+}
+
 function collect_logs(){
     cd ${BUNDLE_DIR}
     mkdir -p logs
@@ -94,6 +234,11 @@ function collect_logs(){
     collect_syslog
     collect_kubelet_log
     collect_longhorn_logs
+    mask_collected_logs
+    if [ -n "$BOUNDED" ]; then
+        # Drop empty logs (missing units, failing commands)
+        find . -maxdepth 1 -type f -size 0 -exec rm -f {} + 2>/dev/null || true
+    fi
 }
 
 collect_sysinfo

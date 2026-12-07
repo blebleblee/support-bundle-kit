@@ -20,8 +20,18 @@ ENV TINI_URL_amd64=https://github.com/krallin/tini/releases/download/${TINI_VERS
     TINI_URL_s390x=https://github.com/krallin/tini/releases/download/${TINI_VERSION}/tini-s390x \
     TINI_URL=TINI_URL_${ARCH}
 
+# yq masks host config files in the node agent. It is pinned and verified:
+# the redaction relies on its expression syntax, and an unverified download
+# runs as root on every node.
+ENV YQ_VERSION=v4.54.3
+ENV YQ_SHA256_amd64=129534601871538efe0ba4c5e62a34fb1d5f469bcb975c4fddeb467d82974973 \
+    YQ_SHA256_arm64=89f69310b61b68d1245065a1241d1fc843f7a36cd6103ffd77ad987613bd1b67 \
+    YQ_SHA256=YQ_SHA256_${ARCH}
+
 RUN curl -sLf ${!TINI_URL} > /usr/bin/tini && chmod +x /usr/bin/tini && \
-    curl -sfL https://github.com/mikefarah/yq/releases/latest/download/yq_linux_${ARCH} -o /usr/bin/yq && chmod +x /usr/bin/yq
+    curl -sfL https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_${ARCH} -o /usr/bin/yq && \
+    echo "${!YQ_SHA256}  /usr/bin/yq" | sha256sum -c - && \
+    chmod +x /usr/bin/yq
 
 COPY package/entrypoint.sh /usr/bin/
 RUN chmod +x /usr/bin/entrypoint.sh
@@ -34,6 +44,8 @@ RUN chmod +x /usr/bin/support-bundle-kit
 
 ADD hack/collector-* /usr/bin/
 RUN chmod +x /usr/bin/collector-*
+
+ADD hack/sbk-redact-lib.sh /usr/bin/
 
 ADD hack/common /tmp/
 

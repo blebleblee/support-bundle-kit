@@ -93,11 +93,29 @@ collect_etc ${BUNDLE_DIR}/configs/etc
 ###############################################################################
 mkdir -p scc
 
-# Generate supportconfig from node
+# Generate supportconfig from node. Whatever happens (failure, a stopped
+# run), nothing it writes may stay in the host's /var/log.
+# A stop (SIGTERM from the agent entry point) exits through the EXIT trap:
+# supportconfig runs in the background with wait, because bash defers traps
+# while a foreground child runs. Leftovers of an earlier killed run (same
+# name, or scc_supportbundle* of older versions) are removed first.
+SCC_BASE="$HOST_PATH/var/log/scc_supportconfig_$SUPPORT_BUNDLE_NODE_NAME"
+SCC_PID=""
+scc_cleanup() {
+    [ -n "$SCC_PID" ] && kill -KILL "$SCC_PID" >/dev/null 2>&1
+    command -v pkill >/dev/null 2>&1 && pkill -KILL -f -- "-B supportconfig_$SUPPORT_BUNDLE_NODE_NAME" >/dev/null 2>&1
+    rm -rf "$SCC_BASE" "$SCC_BASE.txz" "$SCC_BASE.txz.md5"
+}
+rm -rf "$SCC_BASE" "$SCC_BASE.txz" "$SCC_BASE.txz.md5" "$HOST_PATH"/var/log/scc_supportbundle*
+trap 'scc_cleanup' EXIT
+trap 'exit 143' TERM INT
 chroot $HOST_PATH /sbin/supportconfig -c -m -B supportconfig_$SUPPORT_BUNDLE_NODE_NAME \
-    -i BOOT,DAEMONS,ETC,ISCSI,MEM,MOD,NTP,SMART,DISK,pharvester_plugin_rke2,pharvester_plugin_console
-mv $HOST_PATH/var/log/scc_supportconfig_$SUPPORT_BUNDLE_NODE_NAME.txz ./scc
-rm -f $HOST_PATH/var/log/scc_supportconfig_$SUPPORT_BUNDLE_NODE_NAME.txz.md5
+    -i BOOT,DAEMONS,ETC,ISCSI,MEM,MOD,NTP,SMART,DISK,pharvester_plugin_rke2,pharvester_plugin_console &
+SCC_PID=$!
+wait "$SCC_PID"
+SCC_PID=""
+[ -f "$SCC_BASE.txz" ] && mv "$SCC_BASE.txz" ./scc
+rm -rf "$SCC_BASE" "$SCC_BASE.txz.md5"
 
 ###############################################################################
 # collect logs

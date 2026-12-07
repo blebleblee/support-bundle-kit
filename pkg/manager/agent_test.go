@@ -108,8 +108,13 @@ func TestBuildDaemonSetOptionalEnv(t *testing.T) {
 		sbm  *SupportBundleManager
 		want map[string]string
 	}{
-		"none":  {&SupportBundleManager{}, map[string]string{}},
-		"token": {&SupportBundleManager{AccessToken: "tok"}, map[string]string{AccessTokenEnv: "tok"}},
+		"none":              {&SupportBundleManager{}, map[string]string{}},
+		"redact":            {&SupportBundleManager{Redact: true}, map[string]string{RedactEnv: "true"}},
+		"supportconfig":     {&SupportBundleManager{NodeSupportconfig: true}, map[string]string{NodeSupportconfigEnv: "true"}},
+		"token":             {&SupportBundleManager{AccessToken: "tok"}, map[string]string{AccessTokenEnv: "tok"}},
+		"mode":              {&SupportBundleManager{CollectorMode: "harvester"}, map[string]string{CollectorModeEnv: "harvester"}},
+		"auto (light mode)": {&SupportBundleManager{NodeCollectors: "auto"}, map[string]string{NodeCollectorsEnv: "auto", CollectorModeEnv: "light", "LONGHORN_LOG_PATH": ""}},
+		"auto harvester":    {&SupportBundleManager{NodeCollectors: "auto", CollectorMode: "Harvester"}, map[string]string{NodeCollectorsEnv: "auto", CollectorModeEnv: "harvester", "LONGHORN_LOG_PATH": ""}},
 	}
 	base := map[string]bool{"SUPPORT_BUNDLE_HOST_PATH": true, "SUPPORT_BUNDLE_NODE_NAME": true, "SUPPORT_BUNDLE_MANAGER_URL": true, "SUPPORT_BUNDLE_COLLECTOR": true}
 	for name, tc := range cases {
@@ -122,6 +127,9 @@ func TestBuildDaemonSetOptionalEnv(t *testing.T) {
 			assert.Equal(t, tc.want, env)
 		})
 	}
+	// the automatic collectors read the host's namespaces (collector-rke2)
+	ds := (&AgentDaemonSet{sbm: &SupportBundleManager{NodeCollectors: "auto"}}).buildDaemonSet("img", "http://m", nil)
+	assert.True(t, ds.Spec.Template.Spec.HostPID)
 }
 
 func TestBuildDaemonSetHardened(t *testing.T) {
@@ -149,6 +157,41 @@ func TestBuildDaemonSetHardened(t *testing.T) {
 	assert.Equal(t, "2Gi", spec.Volumes[0].EmptyDir.SizeLimit.String())
 	assert.Equal(t, "/", spec.Volumes[1].HostPath.Path)
 	assert.Equal(t, map[string]string{}, spec.NodeSelector, "the node selector is not changed by --agent-hardened")
+}
+
+func TestBuildDaemonSetHardenedHostMountWritableOnlyWhenNeeded(t *testing.T) {
+	cases := map[string]struct {
+		sbm      *SupportBundleManager
+		writable bool
+	}{
+		"default":                      {&SupportBundleManager{}, false},
+		"node supportconfig requested": {&SupportBundleManager{NodeSupportconfig: true}, true},
+		"harvester mode":               {&SupportBundleManager{CollectorMode: "harvester"}, true},
+		"light mode":                   {&SupportBundleManager{CollectorMode: "light"}, false},
+		"harvester module, no mode":    {&SupportBundleManager{BundleCollectors: []string{"cluster", "default", "harvester"}}, false},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			tc.sbm.AgentHardened = true
+			ds := (&AgentDaemonSet{sbm: tc.sbm}).buildDaemonSet("img", "http://m", nil)
+			mount := ds.Spec.Template.Spec.Containers[0].VolumeMounts[0]
+			assert.Equal(t, !tc.writable, mount.ReadOnly)
+			limit := ds.Spec.Template.Spec.Containers[0].Resources.Limits.Memory().Value()
+			if tc.writable {
+				assert.Nil(t, mount.RecursiveReadOnly)
+				assert.GreaterOrEqual(t, limit, int64(2<<30), "supportconfig needs headroom")
+			} else {
+				assert.Equal(t, int64(512<<20), limit)
+			}
+		})
+	}
+}
+
+func TestValidateOptions(t *testing.T) {
+	assert.NoError(t, (&SupportBundleManager{}).validateOptions())
+	assert.NoError(t, (&SupportBundleManager{CollectorMode: "light", NodeCollectors: "auto"}).validateOptions())
+	assert.Error(t, (&SupportBundleManager{CollectorMode: "full"}).validateOptions())
+	assert.Error(t, (&SupportBundleManager{NodeCollectors: "all"}).validateOptions())
 }
 
 func TestBuildDaemonSetNodeTargeting(t *testing.T) {
@@ -194,4 +237,18 @@ func TestBuildDaemonSetHardenedBoundsDisk(t *testing.T) {
 	assert.Equal(t, resource.MustParse("64Mi"), c.Resources.Requests[corev1.ResourceEphemeralStorage])
 	assert.True(t, c.Resources.Requests.Cpu().IsZero())
 	assert.Equal(t, "64Mi", c.Resources.Requests.Memory().String())
+}
+
+// supportconfig gets a larger working directory.
+func TestBuildDaemonSetSupportconfigCacheIsLarger(t *testing.T) {
+	m := &SupportBundleManager{BundleName: "b", PodNamespace: "ns", AgentHardened: true, NodeSupportconfig: true}
+	spec := (&AgentDaemonSet{sbm: m}).buildDaemonSet("img", "http://x", nil).Spec.Template.Spec
+	found := false
+	for _, v := range spec.Volumes {
+		if v.Name == "cache" {
+			found = true
+			assert.Equal(t, "4Gi", v.EmptyDir.SizeLimit.String())
+		}
+	}
+	assert.True(t, found)
 }

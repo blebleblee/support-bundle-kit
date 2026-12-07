@@ -3,6 +3,7 @@ package manager
 import (
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/pkg/errors"
@@ -237,7 +238,7 @@ func (a *AgentDaemonSet) buildDaemonSet(image string, managerURL string, manager
 		}
 	}
 
-	if a.sbm.SpecifyCollector == "longhorn" {
+	if a.sbm.SpecifyCollector == "longhorn" || a.sbm.autoNodeCollectors() {
 		a.prepareDaemonSetForLonghorn(daemonSet)
 	}
 	a.addOptionalEnv(daemonSet, managerPod)
@@ -254,7 +255,9 @@ func (a *AgentDaemonSet) buildDaemonSet(image string, managerURL string, manager
 }
 
 // prepareDaemonSetForLonghorn gives collector-longhorn the host's process
-// namespace and its log path.
+// namespace and its log path. The automatic node collectors
+// (--node-collectors=auto) run collector-longhorn too, and collector-rke2
+// reads the host's network namespace through hostPID.
 func (a *AgentDaemonSet) prepareDaemonSetForLonghorn(daemonSet *appsv1.DaemonSet) {
 	daemonSet.Spec.Template.Spec.HostPID = true
 	daemonSet.Spec.Template.Spec.Containers[0].Env = append(daemonSet.Spec.Template.Spec.Containers[0].Env, corev1.EnvVar{
@@ -268,15 +271,31 @@ func (a *AgentDaemonSet) prepareDaemonSetForLonghorn(daemonSet *appsv1.DaemonSet
 // as before these options existed.
 func (a *AgentDaemonSet) addOptionalEnv(daemonSet *appsv1.DaemonSet, managerPod *corev1.Pod) {
 	c := &daemonSet.Spec.Template.Spec.Containers[0]
+	add := func(name, value string) {
+		c.Env = append(c.Env, corev1.EnvVar{Name: name, Value: value})
+	}
+	if a.sbm.NodeSupportconfig {
+		add(NodeSupportconfigEnv, "true")
+	}
 	if a.sbm.AccessToken != "" {
 		c.Env = append(c.Env, agentAccessTokenEnv(managerPod, a.sbm.AccessToken, a.sbm.AccessTokenFromFlag))
+	}
+	if a.sbm.Redact {
+		add(RedactEnv, "true")
+	}
+	if a.sbm.autoNodeCollectors() {
+		add(NodeCollectorsEnv, NodeCollectorsAuto)
+	}
+	if mode := a.sbm.agentCollectorMode(); mode != "" {
+		add(CollectorModeEnv, mode)
 	}
 }
 
 // harden applies the hardened agent pod spec (--agent-hardened): no API
 // token, the host's process namespace (journal, processes, nsenter), the
 // SELinux type that may read the host, bounded memory and disk, a bounded
-// working directory, and a read-only host mount.
+// working directory, and a read-only host mount unless supportconfig must
+// write to the host.
 func (a *AgentDaemonSet) harden(daemonSet *appsv1.DaemonSet) {
 	spec := &daemonSet.Spec.Template.Spec
 	spec.AutomountServiceAccountToken = &noAutomount
@@ -336,29 +355,39 @@ func agentAccessTokenEnv(managerPod *corev1.Pod, token string, fromFlag bool) co
 	return corev1.EnvVar{Name: AccessTokenEnv, ValueFrom: &corev1.EnvVarSource{SecretKeyRef: ref.DeepCopy()}}
 }
 
-// agentMemoryRequest is what the agent asks the scheduler for.
+// agentMemoryRequest is what the agent asks the scheduler for; it uses far
+// more only while supportconfig runs.
 const agentMemoryRequest = "64Mi"
 
 // agentCachePath is the collector script's default working directory
 // (SUPPORT_BUNDLE_CACHE_PATH unset).
 const agentCachePath = "/tmp/support-bundle"
 
-// cacheSizeLimit bounds the agent's working directory.
+// cacheSizeLimit bounds the agent's working directory. Supportconfig copies
+// its archive there, so it gets more room.
 func (a *AgentDaemonSet) cacheSizeLimit() *resource.Quantity {
 	q := resource.MustParse("2Gi")
+	if a.hostMountWritable() {
+		q = resource.MustParse("4Gi")
+	}
 	return &q
 }
 
-// agentResources caps the agent's memory and disk.
+// agentResources caps the agent's memory and disk, leaving room for
+// supportconfig, which runs inside the agent's cgroup when the host mount is
+// writable.
 func (a *AgentDaemonSet) agentResources() corev1.ResourceRequirements {
 	memLimit := "512Mi"
+	if a.hostMountWritable() {
+		memLimit = "2Gi"
+	}
 	// The disk limit covers the working directory plus the container's own
 	// layer and logs; above it the kubelet evicts the agent, which the
 	// manager reports for that node.
 	diskLimit := a.cacheSizeLimit().DeepCopy()
 	diskLimit.Add(resource.MustParse("512Mi"))
 	// Small explicit requests: without them Kubernetes sets each request to
-	// its limit (512Mi of memory), and on a node fully allocated by
+	// its limit (512Mi or 2Gi of memory), and on a node fully allocated by
 	// VMs or workloads the agent stays Pending and the node is missing from
 	// the bundle. The disk request keeps the agent off nodes without
 	// allocatable ephemeral storage.
@@ -393,17 +422,83 @@ func (a *AgentDaemonSet) agentNodeSelector() map[string]string {
 	return selector
 }
 
-// hostVolumeMount mounts the host root read-only, recursively where the
-// runtime supports it (Kubernetes 1.30+); elsewhere the field is ignored and
-// sub-mounts stay writable, see the docs.
+// hostMountWritable reports whether the hardened agent needs to write to the
+// host. Only supportconfig does (it writes its archive to the host's
+// /var/log), which happens in Harvester mode and when explicitly requested.
+func (a *AgentDaemonSet) hostMountWritable() bool {
+	return a.sbm.NodeSupportconfig || a.sbm.harvesterMode()
+}
+
+// hostVolumeMount mounts the host root. Read-only mounts are made recursively
+// read-only where the runtime supports it (Kubernetes 1.30+); elsewhere the
+// field is ignored and sub-mounts stay writable, see the docs.
 func (a *AgentDaemonSet) hostVolumeMount() corev1.VolumeMount {
-	rro := corev1.RecursiveReadOnlyIfPossible
-	return corev1.VolumeMount{
-		Name:              "host",
-		MountPath:         "/host",
-		ReadOnly:          true,
-		RecursiveReadOnly: &rro,
+	m := corev1.VolumeMount{
+		Name:      "host",
+		MountPath: "/host",
+		ReadOnly:  !a.hostMountWritable(),
 	}
+	if m.ReadOnly {
+		rro := corev1.RecursiveReadOnlyIfPossible
+		m.RecursiveReadOnly = &rro
+	}
+	return m
+}
+
+// Collector modes passed to the agent in SUPPORT_BUNDLE_COLLECTOR_MODE
+// (--collector-mode). The agent only uses them with --node-collectors=auto.
+const (
+	CollectorModeHarvester = "harvester"
+	CollectorModeLight     = "light"
+)
+
+// Agent environment variables of the opt-in options.
+const (
+	CollectorModeEnv     = "SUPPORT_BUNDLE_COLLECTOR_MODE"
+	RedactEnv            = "SUPPORT_BUNDLE_REDACT"
+	NodeCollectorsEnv    = "SUPPORT_BUNDLE_NODE_COLLECTORS"
+	NodeSupportconfigEnv = "SUPPORT_BUNDLE_NODE_SUPPORTCONFIG"
+)
+
+// NodeCollectorsAuto selects the node collectors by what the node runs
+// (collector-rke2 on any distribution, collector-longhorn where Longhorn
+// logs exist) instead of by the OS ID.
+const NodeCollectorsAuto = "auto"
+
+func (m *SupportBundleManager) autoNodeCollectors() bool {
+	return strings.EqualFold(strings.TrimSpace(m.NodeCollectors), NodeCollectorsAuto)
+}
+
+// harvesterMode reports whether --collector-mode=harvester was given.
+func (m *SupportBundleManager) harvesterMode() bool {
+	return strings.EqualFold(strings.TrimSpace(m.CollectorMode), CollectorModeHarvester)
+}
+
+// agentCollectorMode is the mode passed to the agents: the explicit
+// --collector-mode, or "light" with the automatic node collectors. Empty
+// when neither applies: the agent then selects its collector by the OS ID
+// as it always did.
+func (m *SupportBundleManager) agentCollectorMode() string {
+	mode := strings.ToLower(strings.TrimSpace(m.CollectorMode))
+	if mode == "" && m.autoNodeCollectors() {
+		return CollectorModeLight
+	}
+	return mode
+}
+
+// validateOptions rejects unknown option values.
+func (m *SupportBundleManager) validateOptions() error {
+	switch strings.ToLower(strings.TrimSpace(m.CollectorMode)) {
+	case "", CollectorModeHarvester, CollectorModeLight:
+	default:
+		return fmt.Errorf("invalid collector mode %q (harvester or light)", m.CollectorMode)
+	}
+	switch strings.ToLower(strings.TrimSpace(m.NodeCollectors)) {
+	case "", NodeCollectorsAuto:
+	default:
+		return fmt.Errorf("invalid node collectors %q (auto, or empty for the selection by OS)", m.NodeCollectors)
+	}
+	return nil
 }
 
 func (a *AgentDaemonSet) Cleanup() error {

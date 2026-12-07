@@ -1,0 +1,328 @@
+#!/bin/bash -ux
+# Generic node collector for RKE2, K3s and other Kubernetes nodes on any Linux.
+# Everything is best effort: a failing step must never stop the others, and
+# nothing here may write to the host (the host is mounted read-only unless the
+# optional supportconfig run is requested).
+
+source /tmp/common 2>/dev/null || true
+JOURNALCTL=${JOURNALCTL:-"journalctl -o short-precise"}
+
+HOST_PATH=$1
+BUNDLE_DIR=$2
+
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=hack/sbk-redact-lib.sh
+source "${SBK_REDACT_LIB:-$SCRIPT_DIR/sbk-redact-lib.sh}" 2>/dev/null \
+    || source /usr/bin/sbk-redact-lib.sh 2>/dev/null \
+    || { echo "[support-bundle] redaction library missing, refusing to copy host configs" >&2; SBK_NO_REDACT=1; }
+SBK_LOG_CAP_BYTES=${SBK_LOG_CAP_BYTES:-52428800}
+
+lower() {
+    printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
+run_limited() {
+    if declare -F sbk_run >/dev/null; then
+        sbk_run "$@"
+    else
+        shift
+        "$@"
+    fi
+}
+
+collect_etc() {
+    local to_dir=$1
+
+    [ -f "${HOST_PATH}/etc/hostname" ] && cp "${HOST_PATH}/etc/hostname" "$to_dir/"
+    [ -f "${HOST_PATH}/etc/os-release" ] && cp "${HOST_PATH}/etc/os-release" "$to_dir/"
+
+    if [ -n "${SBK_NO_REDACT:-}" ]; then
+        return 0
+    fi
+
+    local d
+    for d in agent installer rancherd rke2 k3s; do
+        if [ -d "${HOST_PATH}/etc/rancher/$d" ]; then
+            sbk_copy_config_tree "${HOST_PATH}/etc/rancher/$d" "$to_dir/rancher/$d"
+        fi
+    done
+
+    if [ -f "${HOST_PATH}/etc/multipath.conf" ]; then
+        if cp "${HOST_PATH}/etc/multipath.conf" "$to_dir/"; then
+            sbk_mask_text "$to_dir/multipath.conf" || rm -f "$to_dir/multipath.conf"
+        fi
+    fi
+}
+
+# find_runtime_bin NAME: path (inside HOST_PATH) of a containerd/crictl binary.
+find_runtime_bin() {
+    local name=$1 bin
+    for bin in \
+        "${HOST_PATH}/var/lib/rancher/rke2/bin/$name" \
+        "${HOST_PATH}/var/lib/rancher/k3s/data/current/bin/$name" \
+        "${HOST_PATH}/usr/local/bin/$name" \
+        "${HOST_PATH}/usr/bin/$name"; do
+        if [ -x "$bin" ]; then
+            echo "$bin"
+            return 0
+        fi
+    done
+    return 1
+}
+
+find_containerd_sock() {
+    local s
+    for s in \
+        "${HOST_PATH}/run/k3s/containerd/containerd.sock" \
+        "${HOST_PATH}/run/containerd/containerd.sock" \
+        "${HOST_PATH}/var/run/containerd/containerd.sock"; do
+        if [ -S "$s" ]; then
+            echo "$s"
+            return 0
+        fi
+    done
+    return 1
+}
+
+collect_runtime_info() {
+    local sock ctr crictl
+    sock=$(find_containerd_sock) || return 0
+    if ctr=$(find_runtime_bin ctr); then
+        run_limited 30 "$ctr" --address "$sock" -n k8s.io images ls > containerd-images.log 2>&1 || true
+    fi
+    if crictl=$(find_runtime_bin crictl); then
+        run_limited 30 "$crictl" --runtime-endpoint "unix://$sock" ps -a > crictl-ps.log 2>&1 || true
+    fi
+}
+
+collect_system_info() {
+    {
+        echo "### uptime";   run_limited 30 uptime
+        echo "### df -h";    run_limited 30 df -h
+        echo "### free -m";  run_limited 30 free -m
+        echo "### uname -a"; uname -a
+    } > system-info.log 2>&1 || true
+
+    # Network data must come from the host's network namespace. nsenter needs
+    # setns, which the (non-privileged) agent usually lacks; then the commands
+    # run chrooted in the pod namespace, which the header says, and the host's
+    # interfaces and routes are read from /proc/1/net (hostPID) instead.
+    local hostcmd=run_limited_chroot
+    if declare -F sbk_host_cmd >/dev/null; then
+        hostcmd=sbk_host_cmd
+    fi
+    {
+        if declare -F sbk_host_ns_usable >/dev/null && sbk_host_ns_usable; then
+            echo "### namespace: host (nsenter)"
+        else
+            echo "### namespace: pod (nsenter not permitted); see the /proc/1/net sections for the host"
+        fi
+        echo "### ip addr";  $hostcmd 30 ip addr
+        echo "### ip route"; $hostcmd 30 ip route
+        echo "### ss -tlnp";  $hostcmd 30 ss -tlnp
+        echo "### iptables-save line count"
+        $hostcmd 30 iptables-save 2>/dev/null | wc -l
+        local f
+        for f in dev route if_inet6 ipv6_route; do
+            if [ -r "/proc/1/net/$f" ]; then
+                echo "### /proc/1/net/$f (host)"
+                head -c 1048576 "/proc/1/net/$f"
+            fi
+        done
+    } > network-info.log 2>&1 || true
+
+    {
+        echo "### timedatectl";      $hostcmd 30 timedatectl
+        echo "### chronyc tracking"; $hostcmd 30 chronyc tracking
+    } > time-info.log 2>&1 || true
+}
+
+run_limited_chroot() {
+    local secs=$1
+    shift
+    run_limited "$secs" chroot "$HOST_PATH" "$@"
+}
+
+# Optional: SUSE supportconfig. Heavy (minutes of CPU/IO) and writes to the
+# host, so it only runs when explicitly requested (which also makes the
+# agent's host mount writable).
+collect_supportconfig() {
+    [ "${SUPPORT_BUNDLE_NODE_SUPPORTCONFIG:-false}" = "true" ] || return 0
+    if [ ! -x "${HOST_PATH}/sbin/supportconfig" ] && [ ! -x "${HOST_PATH}/usr/sbin/supportconfig" ]; then
+        echo "supportconfig not available on this host"
+        return 0
+    fi
+
+    local name="supportconfig_${SUPPORT_BUNDLE_NODE_NAME:-node}_$$"
+    SBK_SCC_NAME=$name
+    SBK_SCC_ARTIFACT="${HOST_PATH}/var/log/scc_${name}.txz"
+    # Never leave artefacts on the host, whatever happens: the archive, its
+    # .md5 and the work directory supportconfig leaves when it is stopped.
+    # A stopped agent (SIGTERM from the agent entry point) must run the
+    # cleanup too: exit on TERM/INT so the EXIT trap runs. supportconfig runs
+    # in the background with wait, because bash defers traps while a
+    # foreground child runs.
+    trap 'scc_cleanup' EXIT
+    trap 'exit 143' TERM INT
+    scc_sweep_stale
+    mkdir -p "${BUNDLE_DIR}/scc"
+    # supportconfig records the environment; the access token must not be in it
+    run_limited "${SBK_SCC_TIMEOUT:-1800}" env -u SUPPORT_BUNDLE_ACCESS_TOKEN chroot "$HOST_PATH" supportconfig -Q -B "$name" &
+    SBK_SCC_PID=$!
+    if ! wait "$SBK_SCC_PID"; then
+        echo "supportconfig failed or timed out after ${SBK_SCC_TIMEOUT:-1800}s; no archive is collected" >&2
+        scc_cleanup
+        return 0
+    fi
+    if [ -f "$SBK_SCC_ARTIFACT" ]; then
+        mv "$SBK_SCC_ARTIFACT" "${BUNDLE_DIR}/scc/" || true
+    fi
+    scc_cleanup
+}
+
+# scc_sweep_stale removes what earlier runs left in the host's /var/log when
+# their agent was killed before its cleanup ran: work directories and
+# archives named by this kit (scc_supportconfig_<node>_<pid>, and
+# scc_supportbundle* of older versions) older than 30 minutes. Archives
+# supportconfig names itself (scc_<host>_<date>) are never touched.
+scc_sweep_stale() {
+    [ -d "${HOST_PATH}/var/log" ] || return 0
+    find "${HOST_PATH}/var/log" -maxdepth 1 \( -name "scc_supportconfig_${SUPPORT_BUNDLE_NODE_NAME:-node}_*" \
+        -o -name 'scc_supportbundle*' \) -mmin +30 -exec rm -rf {} + 2>/dev/null || true
+}
+
+# scc_cleanup stops what is left of a supportconfig run (the agent has
+# hostPID, so its helpers are visible) and removes everything it wrote to
+# the host's /var/log.
+scc_cleanup() {
+    [ -n "${SBK_SCC_NAME:-}" ] || return 0
+    [ -n "${SBK_SCC_PID:-}" ] && kill -KILL "$SBK_SCC_PID" >/dev/null 2>&1
+    if command -v pkill >/dev/null 2>&1; then
+        pkill -KILL -f -- "-B $SBK_SCC_NAME" >/dev/null 2>&1 || true
+    fi
+    rm -rf "${HOST_PATH}/var/log/scc_${SBK_SCC_NAME}" "${HOST_PATH}/var/log/scc_${SBK_SCC_NAME}.txz" \
+        "${HOST_PATH}/var/log/scc_${SBK_SCC_NAME}.txz.md5" "${HOST_PATH}/var/log/scc_${SBK_SCC_NAME}.tbz" \
+        "${HOST_PATH}/var/log/scc_${SBK_SCC_NAME}.tgz" 2>/dev/null || true
+}
+
+copy_capped() {
+    local src=$1 dst=$2
+    [ -f "$src" ] || return 0
+    tail -c "$SBK_LOG_CAP_BYTES" "$src" > "$dst" 2>/dev/null || rm -f "$dst"
+}
+
+mkdir -p "${BUNDLE_DIR}"
+cd "${BUNDLE_DIR}" || exit 0
+
+###############################################################################
+# collect configs
+###############################################################################
+mkdir -p "${BUNDLE_DIR}/configs/etc"
+collect_etc "${BUNDLE_DIR}/configs/etc"
+
+###############################################################################
+# collect logs
+# File names must be valid container names for the simulator: lower case,
+# no dots before ".log" (kernel-1.log, not kernel.log.1).
+###############################################################################
+mkdir -p "${BUNDLE_DIR}/logs"
+cd "${BUNDLE_DIR}/logs" || exit 0
+
+# Kernel logs of this and the two previous boots
+run_limited 120 chroot "$HOST_PATH" $JOURNALCTL -k | tail -c "$SBK_LOG_CAP_BYTES" > kernel.log || true
+for i in 1 2; do
+    run_limited 120 chroot "$HOST_PATH" $JOURNALCTL -k -b "-$i" | tail -c "$SBK_LOG_CAP_BYTES" > "kernel-$i.log" || true
+done
+
+# Systemd units for RKE2, K3s, Rancher agents and the node runtime
+units=(rke2-server rke2-agent k3s k3s-agent rancherd rancher-system-agent containerd docker kubelet iscsid NetworkManager systemd-resolved)
+for unit in "${units[@]}"; do
+    out="$(lower "$unit").log"
+    run_limited 120 chroot "$HOST_PATH" $JOURNALCTL -b all -u "$unit" | tail -c 10485760 > "$out" || true
+done
+
+# Nodes without systemd (Alpine/OpenRC, k3OS, some SLE Micro setups) have no
+# journal: the services log to files instead. Each target is filled from the
+# first existing file when the journal gave nothing for it.
+fallback_log() {
+    local target=$1 src
+    shift
+    [ -s "$target" ] && return 0
+    for src in "$@"; do
+        if [ -n "$src" ] && [ -f "$src" ]; then
+            copy_capped "$src" "$target"
+            [ -s "$target" ] && return 0
+        fi
+    done
+    return 0
+}
+first_match() {
+    # first existing file of a glob, or nothing
+    local f
+    for f in "$@"; do
+        if [ -f "$f" ]; then
+            echo "$f"
+            return 0
+        fi
+    done
+    return 0
+}
+H=$HOST_PATH
+fallback_log k3s.log "$H/var/log/k3s.log" "$H/var/log/k3s-service.log" "$H/var/log/k3s-server.log"
+fallback_log k3s-agent.log "$H/var/log/k3s-agent.log" "$H/var/log/k3s-agent-service.log"
+fallback_log rke2-server.log "$H/var/log/rke2.log" "$H/var/log/rke2-server.log"
+fallback_log rke2-agent.log "$H/var/log/rke2-agent.log"
+fallback_log containerd.log "$H/var/log/containerd.log" "$H/var/log/containerd/containerd.log" \
+    "$(first_match "$H"/var/log/containerd*.log)"
+fallback_log docker.log "$H/var/log/docker.log"
+fallback_log rancher-system-agent.log "$H/var/log/rancher-system-agent.log"
+if [ ! -s kernel.log ]; then
+    # dmesg needs CAP_SYSLOG, which the agent has
+    run_limited 30 dmesg 2>/dev/null | tail -c "$SBK_LOG_CAP_BYTES" > kernel.log || true
+fi
+
+# File based logs of RKE2/K3s (newest bytes only). RKE2 writes kubelet.log
+# here even with systemd, so it is collected whenever it exists.
+copy_capped "${HOST_PATH}/var/lib/rancher/rke2/agent/logs/kubelet.log" kubelet.log.tmp
+if [ -s kubelet.log.tmp ]; then
+    # journald has no kubelet unit on RKE2; the file log is the real one
+    [ -s kubelet.log ] && mv kubelet.log kubelet-journal.log
+    mv kubelet.log.tmp kubelet.log
+else
+    rm -f kubelet.log.tmp
+fi
+fallback_log kubelet.log "$H/var/log/kubelet.log" "$(first_match "$H"/var/log/kubelet*.log)"
+copy_capped "${HOST_PATH}/var/lib/rancher/rke2/agent/containerd/containerd.log" containerd-file.log
+copy_capped "${HOST_PATH}/var/lib/rancher/k3s/agent/containerd/containerd.log" k3s-containerd-file.log
+copy_capped "${HOST_PATH}/var/log/console.log" console.log
+
+# Syslog (Debian/Ubuntu) and messages (SUSE, RHEL, Alpine), newest bytes;
+# on nodes without a journal these hold the service logs too.
+copy_capped "${HOST_PATH}/var/log/syslog" syslog.log
+copy_capped "${HOST_PATH}/var/log/messages" messages.log
+
+# Processes (hostPID shows host processes); arguments are masked, and the
+# list is dropped entirely if masking is not possible.
+ps auxww > processes.log 2>/dev/null || true
+if [ -n "${SBK_NO_REDACT:-}" ]; then
+    rm -f processes.log
+else
+    sbk_mask_processes processes.log || rm -f processes.log
+fi
+
+collect_runtime_info || true
+collect_system_info || true
+
+# Credentials in journal, messages, syslog and service logs are masked line
+# by line (sbk-redact-lib.sh).
+if [ -z "${SBK_NO_REDACT:-}" ]; then
+    sbk_mask_logs . || true
+fi
+
+# Drop empty logs (missing units, failing commands)
+find . -maxdepth 1 -type f -size 0 -exec rm -f {} + 2>/dev/null || true
+
+cd "${BUNDLE_DIR}" || exit 0
+collect_supportconfig || true
+
+exit 0

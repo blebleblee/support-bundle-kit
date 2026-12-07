@@ -12,8 +12,21 @@ RUN zypper -n install ca-certificates awk lsb-release rsync docker containerd
 # Install golangci-lint
 RUN curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh | sh -s -- -b "$(go env GOPATH)/bin" $GOLANGCI_LINT_VERSION
 
-# zip for the tests of the node agent's entry script (node bundles).
-RUN zypper -n install zip
+# Tools the node agent scripts use, for their tests: zip (node bundles), and
+# yq for the host config masking (the same pinned, verified version as the
+# agent image, package/Dockerfile). SBK_REQUIRE_YQ makes the masking tests
+# fail instead of skip when yq is missing.
+ENV YQ_VERSION=v4.54.3
+RUN zypper -n install zip && \
+    case "$ARCH" in \
+        amd64) sum=129534601871538efe0ba4c5e62a34fb1d5f469bcb975c4fddeb467d82974973 ;; \
+        arm64) sum=89f69310b61b68d1245065a1241d1fc843f7a36cd6103ffd77ad987613bd1b67 ;; \
+        *) echo "no yq checksum for ARCH=$ARCH" >&2; exit 1 ;; \
+    esac && \
+    curl -sfL https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_${ARCH} -o /usr/local/bin/yq && \
+    echo "${sum}  /usr/local/bin/yq" | sha256sum -c - && \
+    chmod +x /usr/local/bin/yq
+ENV SBK_REQUIRE_YQ=1
 
 # ---- base ----
 FROM builder AS base

@@ -58,15 +58,34 @@ BUNDLE_DIR="${OUTPUT_DIR}/${NODE_NAME}"
 
 mkdir -p "${BUNDLE_DIR}"
 
+# Collectors already run on this node; each runs at most once.
+RAN_COLLECTORS=" "
+
 have_collector() {
     [ -x "$(which "$1" 2>/dev/null)" ]
 }
 
 run_collector() {
     local col=$1
+    case "$RAN_COLLECTORS" in
+        *" $col "*)
+            echo "Collector $col already ran, skipping"
+            return 0
+            ;;
+    esac
+    if ! have_collector "$col"; then
+        echo "Collector $col not found, skipping"
+        return 0
+    fi
+    RAN_COLLECTORS="${RAN_COLLECTORS}${col} "
     echo "Running collector: $col"
-    # Collectors never see the upload token.
+    # Collectors (and supportconfig, which records the environment) never
+    # see the upload token.
     run_waited env -u SUPPORT_BUNDLE_ACCESS_TOKEN "$col" "$HOST_PATH" "$BUNDLE_DIR" || echo "Collector $col exited with $?"
+}
+
+is_harvester_node() {
+    [ -f "${HOST_PATH}/etc/harvester-release.yaml" ]
 }
 
 # Determine OS ID
@@ -103,7 +122,85 @@ select_by_os() {
     fi
 }
 
-select_by_os
+# Collection mode with SUPPORT_BUNDLE_NODE_COLLECTORS=auto, from the
+# manager's --collector-mode: "harvester" (full collection with
+# supportconfig) or "light" (read-only host mount, small memory limit).
+COLLECTOR_MODE=${SUPPORT_BUNDLE_COLLECTOR_MODE:-light}
+
+# Whether the full Harvester collection (supportconfig) may run here.
+harvester_collection_allowed() {
+    [ "$COLLECTOR_MODE" = "harvester" ] || [ "${SUPPORT_BUNDLE_NODE_SUPPORTCONFIG:-false}" = "true" ]
+}
+
+# Light mode on a Harvester node: keep the release information.
+copy_harvester_release_info() {
+    local dst="${BUNDLE_DIR}/configs/etc"
+    mkdir -p "$dst"
+    local f
+    for f in harvester-release.yaml os-release; do
+        [ -f "${HOST_PATH}/etc/$f" ] && cp "${HOST_PATH}/etc/$f" "$dst/" 2>/dev/null
+    done
+    return 0
+}
+
+# select_auto (SUPPORT_BUNDLE_NODE_COLLECTORS=auto) picks the collectors by
+# what the node runs:
+# - Harvester nodes in harvester mode (or with supportconfig requested):
+#   collector-harvester
+# - Harvester nodes in light mode: the generic collector plus release info
+# - a dedicated collector-<os-id> if one exists (e.g. k3os), except the
+#   SLE Micro wrapper which is Harvester specific
+# - otherwise the generic RKE2/K3s collector
+# then the collectors named by SUPPORT_BUNDLE_COLLECTOR, or else
+# collector-longhorn on non-Harvester nodes with Longhorn logs.
+select_auto() {
+    local primary col col_bin
+    if is_harvester_node && harvester_collection_allowed; then
+        primary="collector-harvester"
+    elif is_harvester_node; then
+        primary="collector-rke2"
+        copy_harvester_release_info
+    elif [ -n "$OS_ID" ] && [ "$OS_ID" != "sle-micro-rancher" ] && [ "$OS_ID" != "sl-micro" ] && [ "$OS_ID" != "sles" ] \
+        && have_collector "collector-$OS_ID"; then
+        primary="collector-$OS_ID"
+    else
+        primary="collector-rke2"
+    fi
+    run_collector "$primary"
+
+    if [ -n "${SUPPORT_BUNDLE_COLLECTOR:-}" ]; then
+        IFS=',' read -ra EXTRA_COLLECTORS <<< "$SUPPORT_BUNDLE_COLLECTOR"
+        for col in "${EXTRA_COLLECTORS[@]}"; do
+            col=$(echo "$col" | tr -d '[:space:]')
+            [ -z "$col" ] && continue
+            case "$col" in
+                collector-*) col_bin="$col" ;;
+                *) col_bin="collector-$col" ;;
+            esac
+            if { [ "$col_bin" = "collector-harvester" ] || [ "$col_bin" = "collector-sle-micro-rancher" ]; }; then
+                if ! is_harvester_node; then
+                    echo "Skipping $col_bin: this is not a Harvester node"
+                    continue
+                fi
+                if ! harvester_collection_allowed; then
+                    echo "Skipping $col_bin: the manager runs in $COLLECTOR_MODE mode"
+                    continue
+                fi
+            fi
+            run_collector "$col_bin"
+        done
+    elif ! is_harvester_node && { [ -d "${HOST_PATH}/var/log/longhorn" ] || [ -n "${LONGHORN_LOG_PATH:-}" ]; }; then
+        # Longhorn logs present on this node. Harvester nodes are left out:
+        # their own collector covers Longhorn.
+        run_collector "collector-longhorn"
+    fi
+}
+
+if [ "${SUPPORT_BUNDLE_NODE_COLLECTORS:-}" = "auto" ]; then
+    select_auto
+else
+    select_by_os
+fi
 
 cd "${OUTPUT_DIR}" || idle_forever
 rm -f node_bundle.zip

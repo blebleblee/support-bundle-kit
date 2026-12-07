@@ -399,7 +399,9 @@ func TestAgentUploadsWithAccessToken(t *testing.T) {
 // baseEnv builds an environment whose PATH has the stubs first. With withYq
 // false, PATH has only the system dirs, and a system dir that has yq (GitHub's
 // Ubuntu runners ship it in /usr/bin) is replaced by a copy without it, so yq
-// is unavailable.
+// is unavailable. Redaction is on (the manager's --redact); tests of the
+// default turn it off with SUPPORT_BUNDLE_REDACT=false later in the list (the
+// last value wins).
 func baseEnv(t *testing.T, stubs string, withYq bool) []string {
 	t.Helper()
 	path := stubs
@@ -409,7 +411,7 @@ func baseEnv(t *testing.T, stubs string, withYq bool) []string {
 	if withYq {
 		path = stubs + ":" + os.Getenv("PATH")
 	}
-	return []string{"PATH=" + path, "HOME=" + t.TempDir(), "JOURNALCTL=journalctl"}
+	return []string{"PATH=" + path, "HOME=" + t.TempDir(), "JOURNALCTL=journalctl", "SUPPORT_BUNDLE_REDACT=true"}
 }
 
 // withoutYq returns dir, or, when dir has a yq, a temporary dir of symlinks to
@@ -431,6 +433,27 @@ func withoutYq(t *testing.T, dir string) string {
 	return mirror
 }
 
+func makeFakeHost(t *testing.T) string {
+	t.Helper()
+	host := filepath.Join(t.TempDir(), "host")
+	writeFile(t, filepath.Join(host, "etc", "hostname"), "node-a", 0644)
+	writeFile(t, filepath.Join(host, "etc", "os-release"), "ID=ubuntu\nVERSION_ID=\"22.04\"\n", 0644)
+	writeFile(t, filepath.Join(host, "etc", "rancher", "rke2", "config.yaml"), secretRKE2Config, 0600)
+	writeFile(t, filepath.Join(host, "etc", "rancher", "rke2", "config.yaml.d", "50-extra.yaml"), "token: K10supersecret\n", 0600)
+	writeFile(t, filepath.Join(host, "etc", "rancher", "rke2", "registries.yaml"),
+		"configs:\n  reg.example.com:\n    auth:\n      username: bob\n      password: regpass\n      auth: cm9iOnJlZ3Bhc3M=\n", 0600)
+	writeFile(t, filepath.Join(host, "etc", "rancher", "rke2", "rke2.yaml"), "users:\n- user:\n    client-key-data: kubeconfigsecret\n", 0600)
+	writeFile(t, filepath.Join(host, "etc", "rancher", "rke2", "cloud.conf"), "[Global]\nuser = admin\npassword = vcpass\n", 0600)
+	writeFile(t, filepath.Join(host, "etc", "rancher", "agent", "rancher2_connection_info.json"), `{"kubeConfig":"token: connsecret"}`, 0600)
+	writeFile(t, filepath.Join(host, "etc", "rancher", "agent", "config.yaml"), "workDirectory: /var/lib/rancher/agent/work\n", 0644)
+	writeFile(t, filepath.Join(host, "etc", "rancher", "node", "password"), "nodepw", 0600)
+	writeFile(t, filepath.Join(host, "etc", "rancher", "k3s", "config.yaml"), "token: k3ssecret\n", 0600)
+	writeFile(t, filepath.Join(host, "var", "lib", "rancher", "rke2", "agent", "logs", "kubelet.log"),
+		strings.Repeat("old kubelet line\n", 200)+"newest kubelet line\n", 0644)
+	writeFile(t, filepath.Join(host, "var", "log", "syslog"), "sample syslog content\n", 0644)
+	return host
+}
+
 func runScript(t *testing.T, env []string, script string, args ...string) string {
 	t.Helper()
 	// Execute directly (not "bash script") so the shebang flags apply: the
@@ -441,3 +464,15 @@ func runScript(t *testing.T, env []string, script string, args ...string) string
 	require.NoError(t, err, "script %s failed:\n%s", filepath.Base(script), out)
 	return string(out)
 }
+
+const secretRKE2Config = `token: K10supersecret::server:abc
+agent-token: agentsecret
+server: https://10.0.0.1:9345
+etcd-s3-access-key: AKIAEXAMPLE
+etcd-s3-secret-key: s3secretvalue
+datastore-endpoint: postgres://user:dbpass@db:5432/k3s
+kube-apiserver-arg:
+  - "oidc-client-secret=oidcsecret"
+  - "audit-log-maxage=30"
+service-account-key-file: /var/lib/rancher/sa.key
+`

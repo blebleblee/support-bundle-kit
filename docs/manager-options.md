@@ -6,9 +6,11 @@ This page describes the manager's opt-in options for collecting from any Kuberne
 
 | Flag | Environment variable | Default | Effect |
 |---|---|---|---|
-| `--redact` | `SUPPORT_BUNDLE_REDACT=true` | off | Masks credentials in collected objects and container logs. See [Redaction](#redaction-of-collected-objects-redact). |
+| `--redact` | `SUPPORT_BUNDLE_REDACT=true` | off | Masks credentials in collected objects, container logs and (through the agents) node files. See [Redaction](#redaction-of-collected-objects-redact). |
 | `--secret-scan` | `SUPPORT_BUNDLE_SECRET_SCAN=true` | off | Scans the bundle before packaging and writes `secret-scan.txt`. See [Secret scan](#secret-scan-report-secret-scan). |
 | `--exclude-rancher-credentials` | `SUPPORT_BUNDLE_EXCLUDE_RANCHER_CREDENTIALS=true` | off | Also excludes the Rancher and Fleet types that hold credentials. See [Exclusions](#exclusions). |
+| `--node-collectors` | `SUPPORT_BUNDLE_NODE_COLLECTORS` | empty | `auto` selects the node collectors by what the node runs instead of by its OS ID. See [Node collection](#node-collection-agent). |
+| `--collector-mode` | `SUPPORT_BUNDLE_COLLECTOR_MODE` | empty | `harvester` or `light`, passed to the agents. Only used with `--node-collectors=auto`, where empty means `light`. |
 | `--agent-hardened` | `SUPPORT_BUNDLE_AGENT_HARDENED=true` | off | Read-only host mount, SELinux `spc_t`, no ServiceAccount token, bounded memory and disk for the agents. |
 | `--node-targeting` | `SUPPORT_BUNDLE_NODE_TARGETING=true` | off | Runs agents only on nodes that can run them, gives up nodes that fail during the run, and always removes the agents. |
 | `--self-cleanup` | `SUPPORT_BUNDLE_SELF_CLEANUP=true` | off | On stop, removes the run's own namespace and cluster RBAC. See [Stopping](#stopping-exit-code-and-self-cleanup). |
@@ -23,10 +25,12 @@ This page describes the manager's opt-in options for collecting from any Kuberne
 | `--list-resource-timeout` | `SUPPORT_BUNDLE_LIST_RESOURCE_TIMEOUT` | none | Time limit for all pages of one resource type. A list that hits either limit is recorded as incomplete in `bundleGenerationError.log` and collection moves on. |
 | `--node-bundle-max-bytes` | `SUPPORT_BUNDLE_NODE_BUNDLE_MAX_BYTES` | 0 = unlimited | Largest accepted node bundle upload. A bigger upload is cut off, removed, and answered with `413`. |
 | `--node-upload-budget-bytes` | `SUPPORT_BUNDLE_NODE_UPLOAD_BUDGET_BYTES` | 0 = unlimited | Largest total of all accepted node bundles (a re-upload of a node replaces its earlier size). An upload beyond it is answered with `507` and recorded in `bundleGenerationError.log` and `NodeErrors`. |
-| `--access-token` | `SUPPORT_BUNDLE_ACCESS_TOKEN` | empty | Per-run token. **Set it with the environment variable**: a flag value is visible in the node's process list (`ps`). Collectors run with the variable removed from their environment. When set, `/status`, `/bundle` and `POST /nodes/{name}` require it as the `token` query parameter or the `X-Support-Bundle-Token` header (constant-time compare), and answer `401` otherwise. A rejected upload writes nothing. `/status` needs it too: it reveals the bundle name, phase, file name, size and finding count. The token is passed to the agent DaemonSet, which sends it as a header on upload. When the manager reads the variable from a Secret (`valueFrom.secretKeyRef` in its own pod), the agents read the same Secret, so the token is not written into the DaemonSet spec; the literal value is used without such a Secret, when containers of the pod name different Secrets, or when `--access-token` is given on the command line. When empty, the endpoints are open as before. |
+| `--node-supportconfig` | `SUPPORT_BUNDLE_NODE_SUPPORTCONFIG=true` | off | Runs SUSE `supportconfig` on the nodes (on Harvester nodes through `collector-harvester`). See [supportconfig](#supportconfig-opt-in) below. |
+| `--access-token` | `SUPPORT_BUNDLE_ACCESS_TOKEN` | empty | Per-run token. **Set it with the environment variable**: a flag value is visible in the node's process list (`ps`). Collectors and supportconfig run with the variable removed from their environment. When set, `/status`, `/bundle` and `POST /nodes/{name}` require it as the `token` query parameter or the `X-Support-Bundle-Token` header (constant-time compare), and answer `401` otherwise. A rejected upload writes nothing. `/status` needs it too: it reveals the bundle name, phase, file name, size and finding count. The token is passed to the agent DaemonSet, which sends it as a header on upload. When the manager reads the variable from a Secret (`valueFrom.secretKeyRef` in its own pod), the agents read the same Secret, so the token is not written into the DaemonSet spec; the literal value is used without such a Secret, when containers of the pod name different Secrets, or when `--access-token` is given on the command line. When empty, the endpoints are open as before. |
 | (none) | `POD_NAME` | empty | The manager's own pod name; set it from the downward API (`fieldRef: metadata.name`). The manager owns the agent DaemonSet through its pod and finds it by this name first, then by the labels `app=support-bundle-manager` and `rancher/supportbundle=<bundle name>`, then by the host name. Without any of them no node data is collected (reported in `NodeErrors`). |
 | (none) | `POD_NAMESPACE` | the ServiceAccount namespace | The namespace the manager runs in (downward API). The agent DaemonSet and the state are created there. |
 
+Unknown values of `--collector-mode` and `--node-collectors` are rejected at start.
 
 Other behaviour of the HTTP endpoints:
 
@@ -113,7 +117,7 @@ The bundle format is otherwise unchanged. Null and empty values are still writte
 
 ### Free text (commands, ConfigMap data, logs)
 
-The same line masks are used for string values of collected objects, and for collected container logs:
+The same line masks are used for string values of collected objects, for collected container logs and (as `sed` rules in `hack/sbk-redact-lib.sh`, `sbk_mask_log`) for node logs:
 
 - private keys: the body of every `-----BEGIN ... PRIVATE KEY-----` block, whether it is on one line, JSON-escaped (`\n`) or spread over lines (a YAML `key: |` block, or log lines that each start with a timestamp, a CRI `stdout F ` stream tag, a syslog prefix and/or a klog header `I1205 10:00:00.000000  1 x.go:1] `); the BEGIN and END lines are kept and each body line becomes `***` after its prefix and indentation. No line is removed; after a BEGIN line, base64-looking lines are masked until the END line or the first line that is no key body, with no line limit;
 - `KEY=value`, `key=value`, `key: value` and `"key":"value"` where the key is a credential key as above (also `auth`, `sshKeyContents`, `customData`), e.g. `AWS_SECRET_ACCESS_KEY=...`, `DB_PASS=...`, `password=...`, `"token":"..."`. Quoted values (`"..."`, `'...'`, JSON-escaped `\"...\"`) are masked up to the closing quote. A pair nested in the value of another key is found too: `--from-literal=password=x`, `--env=NPM_TOKEN=x`, `--set=auth.password=x`, `JAVA_OPTS=-Dspring.datasource.password=x`;
@@ -154,11 +158,32 @@ Redaction works on known field names, so a credential in an unexpected place (a 
 
 By default the agent DaemonSet has the same spec as before: an agent on every node matching the node selector, which runs one collector chosen by the node's OS ID (`SUPPORT_BUNDLE_COLLECTOR`, else `collector-<os-id>`, with the SLES and SLE Micro IDs mapped to `collector-sle-micro-rancher`). The manager waits for the bundles of the Ready nodes with an available network; the others are listed in `NodeErrors`. If some agent pods are still not scheduled after 5 minutes, the collection continues with the nodes that have one. With `SUPPORT_BUNDLE_COLLECTOR=longhorn`, `collector-longhorn` writes the same files as before (see below for its masking with `--redact`).
 
+### `--node-collectors=auto`
+
+- **Collector mode:** the agents get `SUPPORT_BUNDLE_COLLECTOR_MODE`: `--collector-mode`, or `light` when it is not set.
+- **Collector choice:** a Harvester node, detected by `/etc/harvester-release.yaml`, runs `collector-harvester` (full collection with supportconfig), exactly once, in `harvester` mode or with `--node-supportconfig`. In `light` mode it runs `collector-rke2` and keeps `/etc/harvester-release.yaml` and `/etc/os-release`. Other nodes run `collector-<os>` if one exists (except the SLE Micro and SLES IDs, whose collectors are Harvester-specific), and `collector-rke2` otherwise.
+- **Longhorn:** `collector-longhorn` runs on non-Harvester nodes that have Longhorn logs (Harvester's collector covers Longhorn). In this mode it is bounded: it keeps the newest 3 `messages*`/`syslog*` files, each capped, copies only `*.log*` files of the Longhorn log directory (capped, flattened; volume data is never copied), writes the journal to `kubelet-journal.log`, and never overwrites a file written by another collector.
+- **Config files:** only YAML/INI-style config files are copied. Kubeconfigs, keys, certificates, tokens, `*.json` and `*.env` files are skipped and listed in `skipped-files.txt` in the node bundle.
+- **Logs:** logs are capped (50 MiB per file by default, 100 MiB for Longhorn).
+- **Nodes without systemd** (Alpine/OpenRC, k3OS, some SLE Micro setups): when the journal is missing or empty for a service, `collector-rke2` copies the service's log file instead: `/var/log/k3s.log` (or `k3s-service.log`), `k3s-agent.log`, `rke2.log`, `containerd*.log`, `docker.log`, `kubelet*.log`, and `dmesg` for the kernel log. `/var/log/messages` and `/var/log/syslog` are always copied (newest 50 MiB each), and so are RKE2's `agent/logs/kubelet.log` and the K3s/RKE2 `containerd.log` files.
+- **Network and time info:** `ip`, `ss`, `iptables-save` and `chronyc` run in the host's namespaces with `nsenter` when the runtime permits it. The agent is not privileged, so usually it does not; then they run chrooted in the pod's namespace, the file says so, and the host's interfaces and routes are copied from `/proc/1/net`.
+- The agent pods get `hostPID` and `LONGHORN_LOG_PATH`, as with `SUPPORT_BUNDLE_COLLECTOR=longhorn`.
+
+### `--redact` on the nodes
+
+The agents get `SUPPORT_BUNDLE_REDACT=true`, and the collectors that use `hack/sbk-redact-lib.sh` (`collector-rke2`, `collector-longhorn`) mask what they copy. Without it the library's masks do nothing.
+
+- **YAML configs** are masked with `yq` only. Without `yq`, or when `yq` cannot parse a file, the file is left out and listed in `skipped-files.txt`. Other config files are masked line by line. The image pins `yq` and checks its SHA-256.
+- **Process lists** mask credential flags and also `-u user:pass`, `Authorization: Bearer|Basic <x>`, the `-p<password>` of MySQL/MariaDB clients, `sshpass -p <password>`, `redis://:pass@` and credential pairs nested in another argument (`-Dspring.datasource.password=x`, `--from-literal=password=x`).
+- **Logs** (`collector-rke2`, `collector-longhorn`): journal units, kernel logs, `messages`, `syslog`, service and Longhorn logs go through `sbk_mask_log` (the free-text masks above, as `sed` rules, line by line; private key bodies spread over lines are masked line by line too, also after a timestamp, CRI stream tag, syslog prefix or klog header). Compressed log rotations cannot be masked line by line and are not shipped. `collector-longhorn` also masks `multipath.conf`. `collector-harvester` is unchanged.
+- **Config masking** (`sbk_mask_text`, `sbk_mask_yaml`) covers underscore keys (`api_key`, `access_key`, `private_key`, `secret_key`), `passphrase`, and TOML `auth = "..."` / `Authorization = "Basic ..."` (containerd `config.toml`, `hosts.toml`). A test keeps the credential keys of the node masks, the object masks and the line masks in step.
+- If the library is missing, the collectors leave out the process list, configs and logs rather than copy them unmasked.
+
 ### `--agent-hardened`
 
-- The host is mounted **read-only** (recursively, where supported).
+- The host is mounted **read-only** (recursively, where supported), unless supportconfig needs to write: `--node-supportconfig`, or `--collector-mode=harvester`.
 - SELinux type `spc_t`, `hostPID`, and no ServiceAccount token (`automountServiceAccountToken: false`): the agents only talk to the manager.
-- **Footprint:** requests 64Mi of memory and 64Mi of ephemeral storage, nothing for CPU (a node fully allocated by VMs must still run it); memory is limited to 512Mi. It works in an `emptyDir` capped at 2Gi; its ephemeral-storage limit is that plus 512Mi, above which the kubelet evicts it and the node is reported.
+- **Footprint:** requests 64Mi of memory and 64Mi of ephemeral storage, nothing for CPU (a node fully allocated by VMs must still run it); memory is limited to 512Mi, or 2Gi when supportconfig can run. It works in an `emptyDir` capped at 2Gi (4Gi with supportconfig); its ephemeral-storage limit is that plus 512Mi, above which the kubelet evicts it and the node is reported.
 
 ### `--node-targeting`
 
@@ -166,6 +191,20 @@ By default the agent DaemonSet has the same spec as before: an agent on every no
 - **Nodes failing during the run:** every 20 seconds the manager checks the nodes it still waits for. A node that stops being Ready or is deleted, or whose agent pod fails, is evicted, disappears or cannot start (image pull, crash loop), is given up after two checks in a row and listed in `NodeErrors`; the run does not wait for the node timeout. A bundle such a node uploads later is still kept.
 - **No pods at all:** if the agent DaemonSet has no pod after 30 seconds and its events show `FailedCreate` (for example a namespace enforcing the `baseline` or `restricted` Pod Security level rejects `hostPID` and the `hostPath` mount), the node phase stops with that reason in `NodeErrors`.
 - The agent DaemonSet is always deleted at the end of the node phase, also after an error.
+
+### Agent robustness
+
+The agent never crash-loops. A failed upload is retried, then logged, and the agent idles until the manager is removed.
+
+## supportconfig (opt-in)
+
+`--node-supportconfig` (`SUPPORT_BUNDLE_NODE_SUPPORTCONFIG=true`) runs SUSE `supportconfig` on every node that has it (SLES, SLE Micro), in addition to the normal collection. Use it when SUSE support asks for a supportconfig.
+
+- **Cost:** minutes of CPU and disk I/O per node. The agent's memory limit rises to 2Gi and its host mount becomes writable, because supportconfig writes its archive to the host's `/var/log`.
+- **Host files:** the archive is moved into the node bundle (`scc/scc_<name>.txz`). Its `.md5`, and on failure the work directory `/var/log/scc_<name>/` and any partial archive, are removed. A run that fails or exceeds its time limit (30 minutes; `TERM`, then `KILL` 10 seconds later) is stopped together with its helper processes and leaves nothing in `/var/log`; no archive is shipped for it. The same holds when the agent itself is stopped (the pod is deleted or the run times out): the collector traps `TERM`/`INT`, stops supportconfig and removes its files. Leftovers of runs whose agent was killed before it could clean up (`scc_supportconfig_<node>_*` older than 30 minutes, and `scc_supportbundle*` of older versions; in Harvester mode its fixed `scc_supportconfig_<node>` name) are removed at the start of the next run. Archives that supportconfig names itself (`scc_<host>_<date>`) are never touched.
+- **Not redacted, not scanned:** the archive is compressed and is shipped as supportconfig wrote it. supportconfig has its own handling of passwords in the files it collects, but the kit does not check it, and the secret scan only lists the archive (`# not scanned: supportconfig archive ...` in `secret-scan.txt`). Review it before sharing the bundle outside SUSE support.
+- **Obfuscation:** recent supportutils versions document options to obfuscate host names, IP and MAC addresses. They are not enabled: their names and availability on SLE Micro 6 / SLES 15 were not verified for this release.
+- The access token is removed from supportconfig's environment, so it is not recorded.
 
 ## Namespaces
 
