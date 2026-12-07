@@ -217,6 +217,8 @@ func TestHttpServerBundleEndpoints(t *testing.T) {
 		OutputDir:      tempDir,
 		bundleFileName: bundleFileName,
 	}
+	// served only once packaging recorded the file (see compressBundle)
+	m.status.SetFileinfo(bundleFileName, int64(len("fake-zip-content")))
 
 	r := mux.NewRouter()
 	s := &HttpServer{

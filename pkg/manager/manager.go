@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -503,10 +502,7 @@ func (m *SupportBundleManager) compressBundle() error {
 	if err != nil {
 		return errors.Wrap(err, "fail to compress bundle")
 	}
-	cmd := exec.Command("zip", "-r", m.getBundlefile(), bundleDir)
-	cmd.Dir = m.OutputDir
-	err = cmd.Run()
-	if err != nil {
+	if err := zipAndRemove(m.getBundlefile(), m.OutputDir, bundleDir); err != nil {
 		return errors.Wrap(err, "fail to compress bundle")
 	}
 

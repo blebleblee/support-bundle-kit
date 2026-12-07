@@ -110,8 +110,30 @@ func (s *HttpServer) getStatus(w http.ResponseWriter, req *http.Request) {
 	}
 }
 
+// readyBundleFile returns the bundle path once packaging has finished. The
+// zip is written in place, so its mere existence does not mean it is complete;
+// the file info is only recorded after zip succeeded.
+func (s *HttpServer) readyBundleFile() (string, bool) {
+	s.manager.status.RLock()
+	fileName := s.manager.status.FileName
+	s.manager.status.RUnlock()
+	if fileName == "" {
+		return "", false
+	}
+	path := filepath.Join(s.manager.OutputDir, fileName)
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return "", false
+	}
+	return path, true
+}
+
 func (s *HttpServer) getBundle(w http.ResponseWriter, req *http.Request) {
-	bundleFile := s.manager.getBundlefile()
+	bundleFile, ok := s.readyBundleFile()
+	if !ok {
+		utils.HttpResponseError(w, http.StatusNotFound, errors.New("bundle is not ready"))
+		return
+	}
 	f, err := os.Open(bundleFile)
 	if err != nil {
 		utils.HttpResponseError(w, http.StatusNotFound, fmt.Errorf("fail to open bundle file: %v", err))

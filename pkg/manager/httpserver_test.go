@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -65,6 +66,27 @@ func markPackaged(t *testing.T, m *SupportBundleManager, content string) {
 	require.NoError(t, os.WriteFile(filepath.Join(m.OutputDir, name), []byte(content), 0644))
 	m.bundleFileName = name
 	m.status.SetFileinfo(name, int64(len(content)))
+}
+
+func TestBundleNotServedBeforePackaging(t *testing.T) {
+	m, srv := newTestServer(t, "")
+
+	// before packaging the bundle path used to be the output directory itself
+	m.bundleFileName = ""
+	for _, p := range []string{"/bundle"} {
+		assert.Equal(t, http.StatusNotFound, do(t, "GET", srv.URL+p, nil, nil).StatusCode, p)
+	}
+
+	// file info recorded but the path is a directory: still not served
+	require.NoError(t, os.MkdirAll(filepath.Join(m.OutputDir, "dir.zip"), 0755))
+	m.status.SetFileinfo("dir.zip", 0)
+	assert.Equal(t, http.StatusNotFound, do(t, "GET", srv.URL+"/bundle", nil, nil).StatusCode)
+
+	markPackaged(t, m, "zip-content")
+	resp := do(t, "GET", srv.URL+"/bundle", nil, nil)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	b, _ := io.ReadAll(resp.Body)
+	assert.Equal(t, "zip-content", string(b))
 }
 
 func TestNoTokenKeepsEndpointsOpen(t *testing.T) {

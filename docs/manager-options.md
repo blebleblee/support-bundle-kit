@@ -23,11 +23,14 @@ This page describes the manager's opt-in options for collecting from any Kuberne
 | (none) | `POD_NAME` | empty | The manager's own pod name; set it from the downward API (`fieldRef: metadata.name`). The manager owns the agent DaemonSet through its pod and finds it by this name first, then by the labels `app=support-bundle-manager` and `rancher/supportbundle=<bundle name>`, then by the host name. Without any of them no node data is collected (reported in `NodeErrors`). |
 | (none) | `POD_NAMESPACE` | the ServiceAccount namespace | The namespace the manager runs in (downward API). The agent DaemonSet and the state are created there. |
 
+
 Other behaviour of the HTTP endpoints:
 
 - `/status` returns `BundleName` next to `Phase`, `Progress`, `FileName` and `FileSize`, so a client can check it is talking to its own run.
 - `/status` has `NodeErrors`, a list of short messages about node data missing from the bundle: the manager pod or the agent pods could not be found or created (with the DaemonSet's `FailedCreate` reason, e.g. a Pod Security violation), nodes whose agent was not scheduled or timed out, rejected uploads. It is omitted when empty, so older clients see the same JSON; at most 20 entries, the full list is in `bundleGenerationError.log`. A bundle can be complete (`Progress` 100) and still have `NodeErrors`: show them to the user.
 - `POST /nodes/{name}` writes the upload to a temporary file and renames it into place only after it was verified as a zip. A rejected or failed upload (`400`, `413`, `507`) leaves no file and never replaces a node bundle accepted earlier.
+- `/bundle` answers `404` until packaging has finished and the bundle is a regular file. Before, it could return `200` with a broken body while the bundle was still being built.
+- Packaging writes the zip in the manager itself and deletes each collected file as soon as it is in the archive, so it needs about one bundle's worth of disk, not two (`zip -r` kept every source until the end). Files already compressed (node zips, `.gz`, `.txz`) are stored, not compressed again.
 - `POST /nodes/{name}` rejects names that are not valid node names (`400`), and, once the agent pods are known, nodes that have no agent pod in this run (`403`). Nothing is written for a rejected upload.
 
 ## Exclusions
