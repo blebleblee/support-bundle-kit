@@ -7,6 +7,12 @@ This page describes the manager's opt-in options for collecting from any Kuberne
 | Flag | Environment variable | Default | Effect |
 |---|---|---|---|
 | `--exclude-rancher-credentials` | `SUPPORT_BUNDLE_EXCLUDE_RANCHER_CREDENTIALS=true` | off | Also excludes the Rancher and Fleet types that hold credentials. See [Exclusions](#exclusions). |
+| `--pod-log-timeout` | `SUPPORT_BUNDLE_POD_LOG_TIMEOUT` | none | Time limit for the whole pod log phase. Logs collected until then are kept; the number of skipped logs is written to `bundleGenerationError.log`. |
+| `--pod-log-stream-timeout` | `SUPPORT_BUNDLE_POD_LOG_STREAM_TIMEOUT` | none | Time limit for one container log. |
+| `--pod-log-limit-bytes` | `SUPPORT_BUNDLE_POD_LOG_LIMIT_BYTES` | none | `limitBytes` of each container log request. |
+| `--pod-log-tail-lines` | `SUPPORT_BUNDLE_POD_LOG_TAIL_LINES` | none | `tailLines` of each container log request, so a capped log keeps recent data. |
+| `--skip-unready-node-pods` | `SUPPORT_BUNDLE_SKIP_UNREADY_NODE_PODS=true` | off | Skips the logs of pods on nodes that are not Ready (their kubelet would only time out); each is listed in `bundleGenerationError.log`. If nodes cannot be listed, no pod is skipped. |
+| `--init-container-logs` | `SUPPORT_BUNDLE_INIT_CONTAINER_LOGS=true` | off | Also collects init container logs. |
 | `--list-request-timeout` | `SUPPORT_BUNDLE_LIST_REQUEST_TIMEOUT` | none | Time limit for one list request (one page) of the cluster collection. |
 | `--list-resource-timeout` | `SUPPORT_BUNDLE_LIST_RESOURCE_TIMEOUT` | none | Time limit for all pages of one resource type. A list that hits either limit is recorded as incomplete in `bundleGenerationError.log` and collection moves on. |
 | (none) | `POD_NAMESPACE` | the ServiceAccount namespace | The namespace the manager runs in (downward API). The agent DaemonSet and the state are created there. |
@@ -41,6 +47,18 @@ The list was checked against the `management.cattle.io`, `fleet.cattle.io`, `ext
 - API discovery runs once per collection run, not once per namespace.
 - A partially failing discovery (for example an unavailable `metrics.k8s.io` APIService) is tolerated. The remaining groups are collected, and the failure is logged once in `bundleGenerationError.log`.
 - Resources that do not support `list` (`tokenreviews`, `subjectaccessreviews`, `selfsubject*reviews`, `localsubjectaccessreviews`, `bindings`, ...) are skipped instead of producing errors.
+
+## Pod logs
+
+- Init container logs are collected with `--init-container-logs`.
+- Previous logs are collected for containers that have restarted and still have a terminated previous instance (`lastState.terminated`). If the kubelet has already removed that instance, the miss is not reported as an error.
+- Log errors (an unreachable kubelet, a removed container) are written to `bundleGenerationError.log` as plain messages; the `BUG:` prefix is kept only for internal errors.
+- Logs are fetched by 4 workers. `--pod-log-limit-bytes`, `--pod-log-tail-lines`, `--pod-log-stream-timeout` and `--pod-log-timeout` bound each log and the whole phase, so a hanging kubelet cannot stall the collection.
+- With `--skip-unready-node-pods`, pods on nodes that are not Ready are skipped.
+
+### Known limitations
+
+- **Log size cap:** the kubelet applies `limitBytes` from the start of the selected lines. When the newest `--pod-log-tail-lines` lines are larger than `--pod-log-limit-bytes`, the end of the log is cut off.
 
 ## Namespaces
 

@@ -7,6 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
@@ -143,50 +146,223 @@ func encodeToYAMLFile(obj interface{}, path string, errLog io.Writer) {
 
 type GetRuntimeObjectListFunc func() (runtime.Object, error)
 
-func (c *Cluster) generateSupportBundleLogs(logsDir string, errLog io.Writer) {
-	namespaces := []string{"default", "kube-system", "cattle-system"}
-	namespaces = append(namespaces, c.sbm.Namespaces...)
+// podContainerNames returns the container names of pod, with the init
+// containers first when includeInit is set (--init-container-logs). Init
+// container logs often hold the reason a pod never started.
+func podContainerNames(pod *corev1.Pod, includeInit bool) []string {
+	names := make([]string, 0, len(pod.Spec.InitContainers)+len(pod.Spec.Containers))
+	if includeInit {
+		for _, c := range pod.Spec.InitContainers {
+			names = append(names, c.Name)
+		}
+	}
+	for _, c := range pod.Spec.Containers {
+		names = append(names, c.Name)
+	}
+	return names
+}
 
-	for _, ns := range namespaces {
-		list, err := c.sbm.k8s.GetAllPodsList(ns)
-		if err != nil {
-			_, _ = fmt.Fprintf(errLog, "Support bundle: cannot get pod list: %v\n", err)
-			return
+// containersWithPreviousLog returns the (init) containers that have a
+// terminated previous instance. A restart count alone is not enough: the
+// kubelet removes old containers (e.g. of retried helm-install Jobs), and
+// then asking for the previous log only fails.
+func containersWithPreviousLog(pod *corev1.Pod) map[string]bool {
+	prev := map[string]bool{}
+	statuses := append(append([]corev1.ContainerStatus{}, pod.Status.InitContainerStatuses...), pod.Status.ContainerStatuses...)
+	for _, st := range statuses {
+		if st.RestartCount > 0 && st.LastTerminationState.Terminated != nil {
+			prev[st.Name] = true
 		}
-		podList, ok := list.(*corev1.PodList)
-		if !ok {
-			_, _ = fmt.Fprintf(errLog, "BUG: Support bundle: didn't get pod list\n")
-			return
-		}
-		for _, pod := range podList.Items {
-			podName := pod.Name
-			podDir := filepath.Join(logsDir, ns, podName)
-			for _, container := range pod.Spec.Containers {
-				req := c.sbm.k8s.GetPodContainerLogRequest(ns, podName, container.Name)
-				getLogToFile(podDir, podName, container.Name, req, c.sbm.context, errLog, false)
-				restartCount, err := c.sbm.k8s.GetPodRestartCount(ns, podName, container.Name)
-				if err != nil {
-					_, _ = fmt.Fprintf(errLog, "Cannot get pod `%s` info (error: %v), just continue", podName, err)
-					continue
-				}
-				if restartCount > 0 {
-					req := c.sbm.k8s.GetPodContainerPreviousLogRequest(ns, podName, container.Name)
-					getLogToFile(podDir, podName, container.Name, req, c.sbm.context, errLog, true)
-				}
+	}
+	return prev
+}
+
+// previousLogGone reports the kubelet's answer for a previous container that
+// no longer exists, which is expected and not a collection error.
+func previousLogGone(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "previous terminated container") && strings.Contains(msg, "not found")
+}
+
+// PodLogWorkers is the number of container logs fetched in parallel.
+var PodLogWorkers = 4
+
+type podLogJob struct {
+	namespace, pod, container, dir string
+	previous                       bool
+}
+
+// syncWriter serialises writes of the log workers to the error log.
+type syncWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (s *syncWriter) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.w.Write(p)
+}
+
+// readyNodes returns the names of Ready nodes, or nil when nodes cannot be
+// listed (then no pod is skipped).
+func (c *Cluster) readyNodes(errLog io.Writer) map[string]bool {
+	list, err := c.sbm.k8s.GetAllNodesList()
+	if err != nil {
+		_, _ = fmt.Fprintf(errLog, "Support bundle: cannot list nodes, collecting logs of all pods: %v\n", err)
+		return nil
+	}
+	nodes, ok := list.(*corev1.NodeList)
+	if !ok {
+		return nil
+	}
+	return readyNodeNames(nodes.Items)
+}
+
+func readyNodeNames(nodes []corev1.Node) map[string]bool {
+	ready := make(map[string]bool, len(nodes))
+	for _, n := range nodes {
+		for _, cond := range n.Status.Conditions {
+			if cond.Type == corev1.NodeReady && cond.Status == corev1.ConditionTrue {
+				ready[n.Name] = true
 			}
 		}
 	}
+	return ready
 }
 
-func getLogToFile(podDir, podName, containerName string, req *rest.Request, sbmContext context.Context, errLog io.Writer, previousLog bool) {
+// podLogJobs lists the container logs to fetch for pods. Pods that were
+// never scheduled have no logs. With a ready set (--skip-unready-node-pods),
+// pods on nodes that are not Ready are skipped and recorded, since their
+// kubelet would only time out.
+func podLogJobs(pods []corev1.Pod, ready map[string]bool, logsDir string, errLog io.Writer, includeInit bool) []podLogJob {
+	var jobs []podLogJob
+	for i := range pods {
+		pod := &pods[i]
+		if pod.Spec.NodeName == "" {
+			continue
+		}
+		if ready != nil && !ready[pod.Spec.NodeName] {
+			_, _ = fmt.Fprintf(errLog, "Skipping logs of pod %s/%s: node %s is not Ready\n", pod.Namespace, pod.Name, pod.Spec.NodeName)
+			continue
+		}
+		dir := filepath.Join(logsDir, pod.Namespace, pod.Name)
+		previous := containersWithPreviousLog(pod)
+		for _, name := range podContainerNames(pod, includeInit) {
+			jobs = append(jobs, podLogJob{namespace: pod.Namespace, pod: pod.Name, container: name, dir: dir})
+			if previous[name] {
+				jobs = append(jobs, podLogJob{namespace: pod.Namespace, pod: pod.Name, container: name, dir: dir, previous: true})
+			}
+		}
+	}
+	return jobs
+}
+
+// runPodLogJobs fetches logs with a small worker pool until ctx ends. Jobs not
+// started by then are counted and reported once.
+func runPodLogJobs(ctx context.Context, jobs []podLogJob, workers int, fetch func(context.Context, podLogJob), errLog io.Writer) {
+	if workers < 1 {
+		workers = 1
+	}
+	ch := make(chan podLogJob)
+	var skipped int64
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range ch {
+				if ctx.Err() != nil {
+					atomic.AddInt64(&skipped, 1)
+					continue
+				}
+				fetch(ctx, j)
+			}
+		}()
+	}
+	for _, j := range jobs {
+		ch <- j
+	}
+	close(ch)
+	wg.Wait()
+	if skipped > 0 {
+		_, _ = fmt.Fprintf(errLog, "Pod log time limit reached: %d of %d container logs were not collected\n", skipped, len(jobs))
+	}
+}
+
+func (c *Cluster) generateSupportBundleLogs(logsDir string, errLog io.Writer) {
+	errLog = &syncWriter{w: errLog}
+	namespaces := append([]string{}, collectors.DefaultNamespaces...)
+	namespaces = append(namespaces, c.sbm.Namespaces...)
+	var ready map[string]bool
+	if c.sbm.SkipUnreadyNodePods {
+		ready = c.readyNodes(errLog)
+	}
+
+	var jobs []podLogJob
+	done := make(map[string]struct{})
+	for _, ns := range namespaces {
+		if _, ok := done[ns]; ok {
+			continue
+		}
+		done[ns] = struct{}{}
+
+		list, err := c.sbm.k8s.GetAllPodsList(ns)
+		if err != nil {
+			_, _ = fmt.Fprintf(errLog, "Support bundle: cannot get pod list for namespace %s: %v\n", ns, err)
+			continue
+		}
+		podList, ok := list.(*corev1.PodList)
+		if !ok {
+			_, _ = fmt.Fprintf(errLog, "BUG: Support bundle: didn't get pod list for namespace %s\n", ns)
+			continue
+		}
+		jobs = append(jobs, podLogJobs(podList.Items, ready, logsDir, errLog, c.sbm.InitContainerLogs)...)
+	}
+
+	// --pod-log-timeout bounds the whole pod log collection; what was
+	// collected until then is kept.
+	ctx, cancel := context.WithCancel(c.sbm.context)
+	if c.sbm.PodLogTimeout > 0 {
+		ctx, cancel = context.WithTimeout(c.sbm.context, c.sbm.PodLogTimeout)
+	}
+	defer cancel()
+	settings := podLogSettings{streamTimeout: c.sbm.PodLogStreamTimeout}
+	runPodLogJobs(ctx, jobs, PodLogWorkers, func(ctx context.Context, j podLogJob) {
+		req := c.sbm.k8s.GetPodContainerLogRequest(j.namespace, j.pod, j.container)
+		if j.previous {
+			req = c.sbm.k8s.GetPodContainerPreviousLogRequest(j.namespace, j.pod, j.container)
+		}
+		getLogToFile(j.dir, j.pod, j.container, req, ctx, errLog, j.previous, settings)
+	}, errLog)
+}
+
+// podLogSettings are the options of a single container log.
+type podLogSettings struct {
+	// streamTimeout bounds one log (0: no limit), so a kubelet that accepts
+	// the connection and then hangs cannot stall the whole cluster phase.
+	streamTimeout time.Duration
+}
+
+func getLogToFile(podDir, podName, containerName string, req *rest.Request, sbmContext context.Context, errLog io.Writer, previousLog bool, settings podLogSettings) {
 	logFileName := filepath.Join(podDir, containerName+".log")
 	if previousLog {
 		logFileName = filepath.Join(podDir, containerName+".log.1")
 	}
-	stream, err := req.Stream(sbmContext)
+	ctx, cancel := context.WithCancel(sbmContext)
+	if settings.streamTimeout > 0 {
+		ctx, cancel = context.WithTimeout(sbmContext, settings.streamTimeout)
+	}
+	defer cancel()
+	stream, err := req.Stream(ctx)
 	if err != nil {
-		_, _ = fmt.Fprintf(errLog, "BUG: Support bundle: cannot get log for pod %v container %v: %v\n",
-			podName, containerName, err)
+		if previousLog && previousLogGone(err) {
+			logrus.Debugf("Previous log of pod %s container %s is gone: %v", podName, containerName, err)
+			return
+		}
+		// an API or kubelet error (node down, container gone), not a bug
+		_, _ = fmt.Fprintf(errLog, "Cannot get the %slog of pod %v container %v: %v\n",
+			map[bool]string{true: "previous ", false: ""}[previousLog], podName, containerName, err)
 		return
 	}
 	logrus.Debugf("Prepare to log to file: %s", logFileName)
@@ -213,7 +389,4 @@ func streamLogToFile(logStream io.ReadCloser, path string, errLog io.Writer) {
 		_ = f.Close()
 	}()
 	_, err = io.Copy(f, logStream)
-	if err != nil {
-		return
-	}
 }

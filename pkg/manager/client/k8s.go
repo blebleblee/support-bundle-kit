@@ -44,19 +44,39 @@ func (k *KubernetesClient) GetPodsListByLabels(namespace string, labels string) 
 	return k.clientSet.CoreV1().Pods(namespace).List(k.Context, metav1.ListOptions{LabelSelector: labels})
 }
 
+// PodLogLimitBytes caps a single container log stream so one noisy container
+// cannot fill the manager's disk (0: no cap, the default). The manager sets
+// it from --pod-log-limit-bytes.
+var PodLogLimitBytes int64
+
 func (k *KubernetesClient) GetPodContainerLogRequest(namespace, podName, containerName string) *rest.Request {
-	return k.clientSet.CoreV1().Pods(namespace).GetLogs(podName, &corev1.PodLogOptions{
-		Container:  containerName,
-		Timestamps: true,
-	})
+	return k.clientSet.CoreV1().Pods(namespace).GetLogs(podName, podLogOptions(containerName, false))
 }
 
 func (k *KubernetesClient) GetPodContainerPreviousLogRequest(namespace, podName, containerName string) *rest.Request {
-	return k.clientSet.CoreV1().Pods(namespace).GetLogs(podName, &corev1.PodLogOptions{
+	return k.clientSet.CoreV1().Pods(namespace).GetLogs(podName, podLogOptions(containerName, true))
+}
+
+// PodLogTailLines asks the kubelet for the newest lines only; LimitBytes
+// alone would keep the oldest bytes of a large log (0: the whole log, the
+// default). The manager sets it from --pod-log-tail-lines.
+var PodLogTailLines int64
+
+func podLogOptions(containerName string, previous bool) *corev1.PodLogOptions {
+	opts := &corev1.PodLogOptions{
 		Container:  containerName,
 		Timestamps: true,
-		Previous:   true,
-	})
+		Previous:   previous,
+	}
+	if PodLogTailLines > 0 {
+		tail := PodLogTailLines
+		opts.TailLines = &tail
+	}
+	if PodLogLimitBytes > 0 {
+		limit := PodLogLimitBytes
+		opts.LimitBytes = &limit
+	}
+	return opts
 }
 
 func (k *KubernetesClient) GetPodRestartCount(namespace, podName, containerName string) (int32, error) {

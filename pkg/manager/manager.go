@@ -51,6 +51,19 @@ type SupportBundleManager struct {
 	ExcludeResourceList []string
 	BundleCollectors    []string
 	SpecifyCollector    string
+	// PodLogTimeout bounds the whole pod log collection (0: no limit).
+	PodLogTimeout time.Duration
+	// PodLogStreamTimeout bounds a single container log (0: no limit).
+	PodLogStreamTimeout time.Duration
+	// PodLogLimitBytes and PodLogTailLines cap a single container log
+	// (0: the whole log).
+	PodLogLimitBytes int64
+	PodLogTailLines  int64
+	// SkipUnreadyNodePods skips the logs of pods on nodes that are not
+	// Ready (their kubelet would only time out).
+	SkipUnreadyNodePods bool
+	// InitContainerLogs collects init container logs too.
+	InitContainerLogs bool
 	// ListRequestTimeout and ListResourceTimeout bound one list request and
 	// all pages of one resource (0: no limit).
 	ListRequestTimeout  time.Duration
@@ -252,6 +265,8 @@ func (m *SupportBundleManager) runPhase(phase RunPhase, progressCount *int, maxP
 func (m *SupportBundleManager) setCollectionDefaults() {
 	client.ListRequestTimeout = m.ListRequestTimeout
 	client.ListResourceBudget = m.ListResourceTimeout
+	client.PodLogLimitBytes = m.PodLogLimitBytes
+	client.PodLogTailLines = m.PodLogTailLines
 	m.BundleCollectors = append(m.BundleCollectors, "cluster", "default")
 	m.ExcludeResources = append([]schema.GroupResource{}, DefaultExcludeResources...)
 	if m.ExcludeRancherCredentials {

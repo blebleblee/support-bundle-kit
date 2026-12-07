@@ -63,6 +63,12 @@ func init() {
 	managerCmd.PersistentFlags().StringVar(&sbm.IssueURL, "issue-url", os.Getenv("SUPPORT_BUNDLE_ISSUE_URL"), "The support bundle issue url")
 	managerCmd.PersistentFlags().DurationVar(&sbm.ListRequestTimeout, "list-request-timeout", parseDurationString(os.Getenv("SUPPORT_BUNDLE_LIST_REQUEST_TIMEOUT")), "Time limit for one list request (one page) of the cluster collection (0: no limit)")
 	managerCmd.PersistentFlags().DurationVar(&sbm.ListResourceTimeout, "list-resource-timeout", parseDurationString(os.Getenv("SUPPORT_BUNDLE_LIST_RESOURCE_TIMEOUT")), "Time limit for all pages of one resource (0: no limit)")
+	managerCmd.PersistentFlags().DurationVar(&sbm.PodLogTimeout, "pod-log-timeout", parseDurationString(os.Getenv("SUPPORT_BUNDLE_POD_LOG_TIMEOUT")), "Time limit for collecting all pod logs (0: no limit)")
+	managerCmd.PersistentFlags().DurationVar(&sbm.PodLogStreamTimeout, "pod-log-stream-timeout", parseDurationString(os.Getenv("SUPPORT_BUNDLE_POD_LOG_STREAM_TIMEOUT")), "Time limit for one container log (0: no limit)")
+	managerCmd.PersistentFlags().Int64Var(&sbm.PodLogLimitBytes, "pod-log-limit-bytes", getEnvInt64("SUPPORT_BUNDLE_POD_LOG_LIMIT_BYTES"), "Largest container log collected, in bytes (0: no limit)")
+	managerCmd.PersistentFlags().Int64Var(&sbm.PodLogTailLines, "pod-log-tail-lines", getEnvInt64("SUPPORT_BUNDLE_POD_LOG_TAIL_LINES"), "Collect only the newest lines of a container log (0: all lines)")
+	managerCmd.PersistentFlags().BoolVar(&sbm.SkipUnreadyNodePods, "skip-unready-node-pods", getEnvBool("SUPPORT_BUNDLE_SKIP_UNREADY_NODE_PODS"), "Do not collect the logs of pods on nodes that are not Ready")
+	managerCmd.PersistentFlags().BoolVar(&sbm.InitContainerLogs, "init-container-logs", getEnvBool("SUPPORT_BUNDLE_INIT_CONTAINER_LOGS"), "Collect the logs of init containers too")
 	managerCmd.PersistentFlags().BoolVar(&sbm.ExcludeRancherCredentials, "exclude-rancher-credentials", getEnvBool("SUPPORT_BUNDLE_EXCLUDE_RANCHER_CREDENTIALS"), "Do not collect the Rancher and Fleet resource types that hold credentials (tokens, auth configs, ...)")
 	managerCmd.PersistentFlags().DurationVar(&sbm.NodeTimeout, "node-timeout", parseDurationString(os.Getenv("SUPPORT_BUNDLE_NODE_TIMEOUT")), "The support bundle node collection time out")
 }
@@ -70,6 +76,14 @@ func init() {
 func getEnvBool(key string) bool {
 	v, err := strconv.ParseBool(os.Getenv(key))
 	return err == nil && v
+}
+
+func getEnvInt64(key string) int64 {
+	v, err := strconv.ParseInt(os.Getenv(key), 10, 64)
+	if err != nil {
+		return 0
+	}
+	return v
 }
 
 // parseDurationString could parse `1s` and `10m` duration string.
