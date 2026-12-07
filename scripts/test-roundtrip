@@ -1,0 +1,15 @@
+#!/bin/bash
+# Bundle -> simulator round trip (build tag simroundtrip). The simulators use
+# free ports, so it runs next to a local cluster; see docs/development.md.
+set -e
+
+cd "$(dirname "$0")/.."
+
+dir=${1:-${SIM_RT_DIR:-}}
+if [ -z "$dir" ]; then
+    dir=$(mktemp -d)
+fi
+
+go build -o bin/support-bundle-kit .
+SIM_RT_DIR="$dir" go test -tags simroundtrip ./pkg/manager/ \
+    -run TestSimRoundTrip -count=1 -v -timeout 30m

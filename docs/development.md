@@ -1,5 +1,130 @@
 # Development instructions
 
+## Building the Binaries and Container Images
+
+### 1. Do You Need to Compile?
+- **Using Prebuilt Images:** If you just want to run the manager on your Kubernetes cluster, you **do not** need to compile anything. The deployment manifests use `rancher/support-bundle-kit:master-head`.
+- **Using Custom Changes:** If you have made changes to the collector scripts or Go source code and want to deploy them to a cluster, you need to compile the binaries and build the container image.
+- **Using the Simulator:** To run the `simulator` CLI tool locally, you can compile the Go binary for your machine.
+
+---
+
+### 2. Building the CLI Binary Locally
+
+Prerequisites: Go 1.22+ installed.
+
+```bash
+# Build binary directly for your local OS and architecture:
+go build -o bin/support-bundle-kit main.go
+
+# Or run the multi-arch build script (outputs to ./bin/):
+./scripts/build
+```
+
+You can then run the CLI:
+```bash
+./bin/support-bundle-kit --help
+./bin/support-bundle-kit simulator --bundle-path /path/to/supportbundle.zip
+```
+
+---
+
+### 3. Building and Packaging the Container Image
+
+To build the container image containing the manager, node agent runner, and all OS/RKE2 collectors:
+
+```bash
+# Step 1: Compile binaries
+./scripts/build
+
+# Step 2: Build container image with your desired tag
+docker build -f package/Dockerfile -t <your-registry>/support-bundle-kit:<tag> .
+
+# Step 3: Push to your container registry accessible by your cluster
+docker push <your-registry>/support-bundle-kit:<tag>
+```
+
+Then pass it to the standalone script with `hack/collect-standalone.sh --image <your-registry>/support-bundle-kit:<tag>`.
+
+---
+
+## Testing
+
+### Unit tests
+
+```bash
+go build ./... && go vet ./pkg/...
+go test ./pkg/... -count=1
+```
+
+The simulator tests start etcd, the apiserver and the kubelet on free ports, so the packages run in parallel and do not need 6443, 2379, 2380 or 10250 to be free. CI runs them this way.
+
+The script tests in `pkg/manager/scripts_test.go` run the node collectors and the agent entry point against a fake host tree with stubbed `chroot`, `journalctl` and `ps`. They need `bash`, `zip`, `curl` and, for the config-redaction tests, `yq` v4 (the tests that need `yq` are skipped without it). Check script syntax with `bash -n hack/<script>`.
+
+### Simulator round trip
+
+`pkg/manager/simroundtrip_test.go` (build tag `simroundtrip`) proves that a bundle produced by the manager loads in the simulator and is useful for debugging Rancher:
+
+1. It writes a synthetic source bundle that looks like a Rancher management cluster. It has Rancher, Fleet and CAPI CRDs, pods with logs and restarts, events (one with a real `eventTime: null`), node zips, and planted fake credentials.
+2. It starts simulator A on that bundle.
+3. It runs the manager's cluster phase against simulator A's API server. It collects once normally and once with a broken aggregated APIService registered, to prove partial discovery is tolerated.
+4. It copies the node zips into the generated bundle, then loads that bundle into simulator B.
+5. It checks simulator B with `kubectl`:
+   - namespaces, nodes and pods, including pod status;
+   - current, previous and init-container logs, and node logs (`kernel-1`, `networkmanager`, ...);
+   - Rancher custom resources and failed objects;
+   - ConfigMap values, the core RBAC API group, large integers and event fields (`count`, first/last timestamps, `source`);
+   - that none of the planted credentials appear anywhere in the bundle.
+
+Run it from the repository root. Each simulator is started with free ports (`--apiserver-port 0` etc.) and is reached through its generated kubeconfig, so a local cluster on 6443 does not get in the way:
+
+```bash
+go build -o bin/support-bundle-kit .
+SIM_RT_DIR=/some/empty/dir go test -tags simroundtrip ./pkg/manager/ \
+    -run TestSimRoundTrip -count=1 -v -timeout 30m
+```
+
+Or `scripts/test-roundtrip [dir]`, which builds the binary and runs the same test (it uses a temporary directory when none is given). It is not part of `scripts/test`, because it takes a few minutes and needs `kubectl`.
+
+| Variable | Meaning |
+|---|---|
+| `SIM_RT_DIR` | Work directory for the source and generated bundles and the simulator homes (required; the test is skipped without it) |
+| `SIM_RT_BIN` | Simulator binary (default `<repo>/bin/support-bundle-kit`) |
+| `SIM_RT_KUBECTL` | `kubectl` binary (default: `kubectl` from `PATH`) |
+
+`TestCollectClusterBundle` runs only the manager's cluster phase against any reachable API server, and writes the bundle to `SIM_RT_OUT`:
+
+```bash
+SIM_RT_KUBECONFIG=<kubeconfig> SIM_RT_OUT=<dir> go test -tags simroundtrip \
+    ./pkg/manager/ -run TestCollectClusterBundle -count=1 -v
+```
+
+### Broken-cluster suite
+
+`scripts/test-broken-cluster` runs the standalone collection against a **disposable** cluster that it
+breaks on purpose, and checks that a bundle still comes out and that nothing is left behind. It
+changes the cluster (fake nodes, cordon, taints) and reverts it on exit, so it refuses to run unless
+`SBK_BROKEN_CLUSTER_OK=1` is set. Never point it at a cluster you care about.
+
+```bash
+SBK_BROKEN_CLUSTER_OK=1 scripts/test-broken-cluster --context <disposable-context> \
+    [--image <collector image>] [dead-nodes] [cordoned] [tainted]
+```
+
+| Scenario | What it does | Checks |
+|---|---|---|
+| `dead-nodes` | Adds a fake node that is not Ready and one under DiskPressure (with capacity, so the scheduler would consider them) | Collection succeeds, every real node is collected, both fake nodes are reported in `bundleGenerationError.log`, no collector pod is placed on a fake node |
+| `cordoned` | Cordons every real node | Collection succeeds and every node is collected |
+| `tainted` | Adds a `NoSchedule` taint to every real node | Collection succeeds and every node is collected |
+
+After each scenario it checks that the run namespace and the cluster RBAC are gone. Without
+scenario arguments it runs all three. Logs and bundles are kept in a temporary directory when a
+check fails. A single-node Rancher Desktop or k3d cluster is enough.
+
+---
+
+## Vendor Dependencies and Patching
+
 The support-bundle-kit simulator patches a few upstream Kubernetes files in the vendor directory. The patch is stored in `patches/simulator.patch`.
 
 After changing Go dependencies, run `go mod vendor` followed by `make simulator-vendor-patch`, then commit the patched vendor files. Renovate does this automatically by running `go generate ./...` after `go mod vendor` (see `vendor_patch.go`); the simulator code generators in `generate.go` require `go generate -tags codegen ./...`. If an upstream change makes a patch hunk incompatible, the target fails and asks for the patch to be refreshed.
@@ -55,6 +180,8 @@ func WipeObjectMetaSystemFields(meta metav1.Object) {
 ```
 ## virtual kubelet log support
 The `support-bundle-kit simulator` runs a minimal virtual-kubelet to support log streaming from the support bundle.
+
+`kubectl logs` options work on the stored logs (pkg/simulator/kubelet/logfilter.go): `--previous` (`<container>.log.1`; for node logs the first rotation, `kernel` -> `kernel-1`), `--since` and `--since-time` (on the RFC3339 timestamp the collector stores at the start of each line; continuation lines without one follow their entry), `--tail` (including `--tail=0`), `--limit-bytes`, and `--timestamps` (without it the stored timestamp is stripped). `--follow` returns after the stored log, since a bundle is a snapshot.
 The simulator listens on localhost, to ensure kubectl and other cli tooling works natively, 
 the routes in the apiserver have been patched to update NodeAddress to localhost.
 The change needs to be performed in method `func LogLocation`

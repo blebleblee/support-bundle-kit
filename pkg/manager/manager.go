@@ -525,11 +525,19 @@ func (m *SupportBundleManager) phaseDone() error {
 }
 
 func (m *SupportBundleManager) initClients() error {
-	var err error
-	m.restConfig, err = rest.InClusterConfig()
+	cfg, err := rest.InClusterConfig()
 	if err != nil {
 		return err
 	}
+	return m.initClientsForConfig(cfg)
+}
+
+// initClientsForConfig builds the API clients from cfg. Split out of
+// initClients so the cluster phase can run against any rest.Config (the
+// simulator round-trip test uses an admin kubeconfig).
+func (m *SupportBundleManager) initClientsForConfig(cfg *rest.Config) error {
+	var err error
+	m.restConfig = cfg
 
 	m.k8s, err = client.NewKubernetesClient(m.context, m.restConfig)
 	if err != nil {
