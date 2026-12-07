@@ -71,6 +71,8 @@ type SupportBundleManager struct {
 	// ExcludeRancherCredentials also excludes the Rancher and Fleet resource
 	// types that hold credentials (RancherCredentialResources).
 	ExcludeRancherCredentials bool
+	// AgentHardened applies the hardened agent pod spec.
+	AgentHardened bool
 	// NodeTargeting runs agents only on nodes that can run them, gives up
 	// nodes that fail while waiting, and always removes the agents.
 	NodeTargeting bool

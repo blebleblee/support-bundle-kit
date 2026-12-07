@@ -3,6 +3,7 @@ package manager
 import (
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
@@ -10,12 +11,18 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/rancher/support-bundle-kit/pkg/types"
 )
 
-const linuxOSLabel = "kubernetes.io/os"
+const (
+	// agentSELinuxType lets the agent read the host filesystem and journal on
+	// SELinux enforcing hosts (SLE Micro, RHEL); ignored elsewhere.
+	agentSELinuxType = "spc_t"
+	linuxOSLabel     = "kubernetes.io/os"
+)
 
 type AgentDaemonSet struct {
 	sbm *SupportBundleManager
@@ -32,26 +39,100 @@ func (a *AgentDaemonSet) Create(image string, managerURL string) (*appsv1.Daemon
 	dsName := a.getDaemonSetName()
 	logrus.Debugf("Creating daemonset %s with image %s", dsName, image)
 
-	// get manager pod for owner reference
-	labels := fmt.Sprintf("app=%s,%s=%s", types.SupportBundleManager, types.SupportBundleLabelKey, a.sbm.BundleName)
-
-	pods, err := a.sbm.k8s.GetPodsListByLabels(a.sbm.PodNamespace, labels)
+	// the manager pod owns the DaemonSet
+	managerPod, err := a.findManagerPod()
 	if err != nil {
 		return nil, err
 	}
 
-	if len(pods.Items) == 0 {
-		return nil, errors.New("no support bundle manager pod found")
+	daemonSet := a.buildDaemonSet(image, managerURL, managerPod)
+
+	created, err := a.sbm.k8s.CreateDaemonSets(a.sbm.PodNamespace, daemonSet)
+	if !apierrors.IsAlreadyExists(err) {
+		return created, err
+	}
+	// A DaemonSet of an earlier manager pod of this run (evicted, then retried
+	// by the Job) is still there; its owner stays as a Failed pod, so it is
+	// not garbage-collected. Replace it: its agents may target other nodes and
+	// upload to the old manager's address.
+	logrus.Warnf("Agent DaemonSet %s already exists (earlier manager pod), replacing it", dsName)
+	if err := a.Cleanup(); err != nil {
+		return nil, errors.Wrap(err, "cannot remove the agent DaemonSet of an earlier manager pod")
+	}
+	deadline := time.Now().Add(daemonSetReplaceTimeout)
+	for {
+		created, err = a.sbm.k8s.CreateDaemonSets(a.sbm.PodNamespace, daemonSet)
+		if !apierrors.IsAlreadyExists(err) || time.Now().After(deadline) {
+			return created, err
+		}
+		select {
+		case <-a.sbm.stopped():
+			return nil, errors.New("stopped while replacing the agent DaemonSet")
+		case <-time.After(daemonSetReplaceInterval):
+		}
+	}
+}
+
+// How long Create waits for an earlier agent DaemonSet to go away.
+var (
+	daemonSetReplaceTimeout  = time.Minute
+	daemonSetReplaceInterval = time.Second
+)
+
+// ManagerPodNameEnv names the manager's own pod. Callers set it from the
+// downward API (fieldRef metadata.name); it is the reliable way to find the
+// pod that owns the agent DaemonSet.
+const ManagerPodNameEnv = "POD_NAME"
+
+// managerPodGetter is the part of the API client findManagerPod needs.
+type managerPodGetter interface {
+	GetPodBy(namespace, name string) (*corev1.Pod, error)
+	GetPodsListByLabels(namespace string, labels string) (*corev1.PodList, error)
+}
+
+// findManagerPod returns the manager's own pod, the owner of the agent
+// DaemonSet: by POD_NAME, then by the historical labels
+// app=support-bundle-manager,rancher/supportbundle=<bundle>, then by the
+// host name (a pod's default host name is its name).
+func (a *AgentDaemonSet) findManagerPod() (*corev1.Pod, error) {
+	return findManagerPod(a.sbm.k8s, a.sbm.PodNamespace, a.sbm.BundleName, os.Getenv(ManagerPodNameEnv), hostname())
+}
+
+func hostname() string {
+	h, _ := os.Hostname()
+	return h
+}
+
+func findManagerPod(c managerPodGetter, ns, bundleName, podName, host string) (*corev1.Pod, error) {
+	if podName != "" {
+		pod, err := c.GetPodBy(ns, podName)
+		if err == nil {
+			return pod, nil
+		}
+		logrus.WithError(err).Warnf("Cannot get the manager pod %s/%s named by %s, trying labels", ns, podName, ManagerPodNameEnv)
 	}
 
-	if len(pods.Items) != 1 {
-		return nil, errors.New("more than one support bundle manager pods are found")
+	labels := fmt.Sprintf("app=%s,%s=%s", types.SupportBundleManager, types.SupportBundleLabelKey, bundleName)
+	pods, err := c.GetPodsListByLabels(ns, labels)
+	if err == nil && len(pods.Items) == 1 {
+		return &pods.Items[0], nil
 	}
-	managerPod := pods.Items[0]
+	var labelErr error
+	switch {
+	case err != nil:
+		labelErr = err
+	case len(pods.Items) == 0:
+		labelErr = fmt.Errorf("no support bundle manager pod found with the labels %s", labels)
+	default:
+		labelErr = fmt.Errorf("%d pods have the labels %s", len(pods.Items), labels)
+	}
 
-	daemonSet := a.buildDaemonSet(image, managerURL, &managerPod)
-
-	return a.sbm.k8s.CreateDaemonSets(a.sbm.PodNamespace, daemonSet)
+	if host != "" && host != podName {
+		if pod, gerr := c.GetPodBy(ns, host); gerr == nil {
+			return pod, nil
+		}
+	}
+	return nil, errors.Wrapf(labelErr, "cannot find the manager pod in namespace %s (set %s from the downward API)", ns, ManagerPodNameEnv)
 }
 
 func (a *AgentDaemonSet) buildDaemonSet(image string, managerURL string, managerPod *corev1.Pod) *appsv1.DaemonSet {
@@ -159,6 +240,9 @@ func (a *AgentDaemonSet) buildDaemonSet(image string, managerURL string, manager
 	if a.sbm.SpecifyCollector == "longhorn" {
 		a.prepareDaemonSetForLonghorn(daemonSet)
 	}
+	if a.sbm.AgentHardened {
+		a.harden(daemonSet)
+	}
 	if a.sbm.NodeTargeting {
 		spec := &daemonSet.Spec.Template.Spec
 		spec.NodeSelector = a.agentNodeSelector()
@@ -178,6 +262,71 @@ func (a *AgentDaemonSet) prepareDaemonSetForLonghorn(daemonSet *appsv1.DaemonSet
 	})
 }
 
+// harden applies the hardened agent pod spec (--agent-hardened): no API
+// token, the host's process namespace (journal, processes, nsenter), the
+// SELinux type that may read the host, bounded memory and disk, a bounded
+// working directory, and a read-only host mount.
+func (a *AgentDaemonSet) harden(daemonSet *appsv1.DaemonSet) {
+	spec := &daemonSet.Spec.Template.Spec
+	spec.AutomountServiceAccountToken = &noAutomount
+	spec.HostPID = true
+	c := &spec.Containers[0]
+	c.SecurityContext.SELinuxOptions = &corev1.SELinuxOptions{Type: agentSELinuxType}
+	c.Resources = a.agentResources()
+	c.VolumeMounts = []corev1.VolumeMount{a.hostVolumeMount(), {
+		Name:      "cache",
+		MountPath: agentCachePath,
+	}}
+	// the agent's working directory, bounded so a large node bundle cannot
+	// fill the node's disk
+	spec.Volumes = append([]corev1.Volume{{
+		Name: "cache",
+		VolumeSource: corev1.VolumeSource{
+			EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: a.cacheSizeLimit()},
+		},
+	}}, spec.Volumes...)
+}
+
+var noAutomount = false
+
+// agentMemoryRequest is what the agent asks the scheduler for.
+const agentMemoryRequest = "64Mi"
+
+// agentCachePath is the collector script's default working directory
+// (SUPPORT_BUNDLE_CACHE_PATH unset).
+const agentCachePath = "/tmp/support-bundle"
+
+// cacheSizeLimit bounds the agent's working directory.
+func (a *AgentDaemonSet) cacheSizeLimit() *resource.Quantity {
+	q := resource.MustParse("2Gi")
+	return &q
+}
+
+// agentResources caps the agent's memory and disk.
+func (a *AgentDaemonSet) agentResources() corev1.ResourceRequirements {
+	memLimit := "512Mi"
+	// The disk limit covers the working directory plus the container's own
+	// layer and logs; above it the kubelet evicts the agent, which the
+	// manager reports for that node.
+	diskLimit := a.cacheSizeLimit().DeepCopy()
+	diskLimit.Add(resource.MustParse("512Mi"))
+	// Small explicit requests: without them Kubernetes sets each request to
+	// its limit (512Mi of memory), and on a node fully allocated by
+	// VMs or workloads the agent stays Pending and the node is missing from
+	// the bundle. The disk request keeps the agent off nodes without
+	// allocatable ephemeral storage.
+	return corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceMemory:           resource.MustParse(agentMemoryRequest),
+			corev1.ResourceEphemeralStorage: resource.MustParse("64Mi"),
+		},
+		Limits: corev1.ResourceList{
+			corev1.ResourceMemory:           resource.MustParse(memLimit),
+			corev1.ResourceEphemeralStorage: diskLimit,
+		},
+	}
+}
+
 // agentAffinity pins the agents to the target nodes, if any.
 func (a *AgentDaemonSet) agentAffinity() *corev1.Affinity {
 	if len(a.targets) == 0 {
@@ -195,6 +344,19 @@ func (a *AgentDaemonSet) agentNodeSelector() map[string]string {
 		selector[linuxOSLabel] = "linux"
 	}
 	return selector
+}
+
+// hostVolumeMount mounts the host root read-only, recursively where the
+// runtime supports it (Kubernetes 1.30+); elsewhere the field is ignored and
+// sub-mounts stay writable, see the docs.
+func (a *AgentDaemonSet) hostVolumeMount() corev1.VolumeMount {
+	rro := corev1.RecursiveReadOnlyIfPossible
+	return corev1.VolumeMount{
+		Name:              "host",
+		MountPath:         "/host",
+		ReadOnly:          true,
+		RecursiveReadOnly: &rro,
+	}
 }
 
 func (a *AgentDaemonSet) Cleanup() error {

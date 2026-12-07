@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 )
@@ -93,6 +94,33 @@ func TestBuildDaemonSetLonghorn(t *testing.T) {
 	assert.Equal(t, want, got)
 }
 
+func TestBuildDaemonSetHardened(t *testing.T) {
+	sbm := &SupportBundleManager{BundleName: "test-bundle", AgentHardened: true}
+	ds := (&AgentDaemonSet{sbm: sbm}).buildDaemonSet("img", "http://m", nil)
+	spec := ds.Spec.Template.Spec
+	container := spec.Containers[0]
+
+	assert.True(t, spec.HostPID, "HostPID for diagnostic access")
+	require.NotNil(t, spec.AutomountServiceAccountToken, "agents only talk to the manager")
+	assert.False(t, *spec.AutomountServiceAccountToken)
+	assert.True(t, container.VolumeMounts[0].ReadOnly, "host is mounted read-only")
+	require.NotNil(t, container.VolumeMounts[0].RecursiveReadOnly)
+	assert.Equal(t, corev1.RecursiveReadOnlyIfPossible, *container.VolumeMounts[0].RecursiveReadOnly)
+	assert.Equal(t, "spc_t", container.SecurityContext.SELinuxOptions.Type)
+	// no CPU request: a node fully allocated by VMs must still run the agent
+	assert.True(t, container.Resources.Requests.Cpu().IsZero())
+	assert.Equal(t, "64Mi", container.Resources.Requests.Memory().String(), "explicit, or Kubernetes defaults it to the 512Mi limit")
+	assert.False(t, container.Resources.Requests.StorageEphemeral().IsZero())
+	assert.False(t, container.Resources.Limits.Memory().IsZero())
+	require.Len(t, container.VolumeMounts, 2)
+	assert.Equal(t, agentCachePath, container.VolumeMounts[1].MountPath)
+	require.Len(t, spec.Volumes, 2)
+	require.NotNil(t, spec.Volumes[0].EmptyDir)
+	assert.Equal(t, "2Gi", spec.Volumes[0].EmptyDir.SizeLimit.String())
+	assert.Equal(t, "/", spec.Volumes[1].HostPath.Path)
+	assert.Equal(t, map[string]string{}, spec.NodeSelector, "the node selector is not changed by --agent-hardened")
+}
+
 func TestBuildDaemonSetNodeTargeting(t *testing.T) {
 	sbm := &SupportBundleManager{NodeSelector: "pool=storage"}
 	ds := (&AgentDaemonSet{sbm: sbm}).buildDaemonSet("img", "http://m", nil)
@@ -109,4 +137,31 @@ func TestBuildDaemonSetNodeTargeting(t *testing.T) {
 	sbm = &SupportBundleManager{NodeSelector: "kubernetes.io/os=windows", NodeTargeting: true}
 	ds = (&AgentDaemonSet{sbm: sbm}).buildDaemonSet("img", "http://m", nil)
 	assert.Equal(t, "windows", ds.Spec.Template.Spec.NodeSelector["kubernetes.io/os"], "an explicit OS choice is respected")
+}
+
+// The hardened agent works in a bounded emptyDir, with small requests.
+func TestBuildDaemonSetHardenedBoundsDisk(t *testing.T) {
+	m := &SupportBundleManager{BundleName: "b", PodNamespace: "ns", AgentHardened: true}
+	spec := (&AgentDaemonSet{sbm: m}).buildDaemonSet("img", "http://x", nil).Spec.Template.Spec
+	c := spec.Containers[0]
+	var cache *corev1.Volume
+	for i := range spec.Volumes {
+		if spec.Volumes[i].Name == "cache" {
+			cache = &spec.Volumes[i]
+		}
+	}
+	require.NotNil(t, cache, "the agent works in a bounded emptyDir, not the container layer")
+	require.NotNil(t, cache.EmptyDir.SizeLimit)
+	assert.Equal(t, "2Gi", cache.EmptyDir.SizeLimit.String())
+	mounted := false
+	for _, vm := range c.VolumeMounts {
+		if vm.Name == "cache" && vm.MountPath == "/tmp/support-bundle" {
+			mounted = true
+		}
+	}
+	assert.True(t, mounted, "mounted at the collector script's default OUTPUT_DIR")
+	assert.Equal(t, "2560Mi", c.Resources.Limits.StorageEphemeral().String())
+	assert.Equal(t, resource.MustParse("64Mi"), c.Resources.Requests[corev1.ResourceEphemeralStorage])
+	assert.True(t, c.Resources.Requests.Cpu().IsZero())
+	assert.Equal(t, "64Mi", c.Resources.Requests.Memory().String())
 }

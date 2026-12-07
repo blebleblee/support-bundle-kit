@@ -7,6 +7,7 @@ This page describes the manager's opt-in options for collecting from any Kuberne
 | Flag | Environment variable | Default | Effect |
 |---|---|---|---|
 | `--exclude-rancher-credentials` | `SUPPORT_BUNDLE_EXCLUDE_RANCHER_CREDENTIALS=true` | off | Also excludes the Rancher and Fleet types that hold credentials. See [Exclusions](#exclusions). |
+| `--agent-hardened` | `SUPPORT_BUNDLE_AGENT_HARDENED=true` | off | Read-only host mount, SELinux `spc_t`, no ServiceAccount token, bounded memory and disk for the agents. |
 | `--node-targeting` | `SUPPORT_BUNDLE_NODE_TARGETING=true` | off | Runs agents only on nodes that can run them, gives up nodes that fail during the run, and always removes the agents. |
 | `--pod-log-timeout` | `SUPPORT_BUNDLE_POD_LOG_TIMEOUT` | none | Time limit for the whole pod log phase. Logs collected until then are kept; the number of skipped logs is written to `bundleGenerationError.log`. |
 | `--pod-log-stream-timeout` | `SUPPORT_BUNDLE_POD_LOG_STREAM_TIMEOUT` | none | Time limit for one container log. |
@@ -16,6 +17,7 @@ This page describes the manager's opt-in options for collecting from any Kuberne
 | `--init-container-logs` | `SUPPORT_BUNDLE_INIT_CONTAINER_LOGS=true` | off | Also collects init container logs. |
 | `--list-request-timeout` | `SUPPORT_BUNDLE_LIST_REQUEST_TIMEOUT` | none | Time limit for one list request (one page) of the cluster collection. |
 | `--list-resource-timeout` | `SUPPORT_BUNDLE_LIST_RESOURCE_TIMEOUT` | none | Time limit for all pages of one resource type. A list that hits either limit is recorded as incomplete in `bundleGenerationError.log` and collection moves on. |
+| (none) | `POD_NAME` | empty | The manager's own pod name; set it from the downward API (`fieldRef: metadata.name`). The manager owns the agent DaemonSet through its pod and finds it by this name first, then by the labels `app=support-bundle-manager` and `rancher/supportbundle=<bundle name>`, then by the host name. Without any of them no node data is collected (reported in `NodeErrors`). |
 | (none) | `POD_NAMESPACE` | the ServiceAccount namespace | The namespace the manager runs in (downward API). The agent DaemonSet and the state are created there. |
 
 Other behaviour of the HTTP endpoints:
@@ -62,10 +64,17 @@ The list was checked against the `management.cattle.io`, `fleet.cattle.io`, `ext
 ### Known limitations
 
 - **Log size cap:** the kubelet applies `limitBytes` from the start of the selected lines. When the newest `--pod-log-tail-lines` lines are larger than `--pod-log-limit-bytes`, the end of the log is cut off.
+- **Read-only host mount** (`--agent-hardened`): the host mount is recursively read-only only where the runtime supports it (Kubernetes 1.30+ with a recent containerd). Elsewhere, mounts below `/` on the host (e.g. `/var`) stay writable in the agent. The collectors do not write to the host, except supportconfig.
 
 ## Node collection (agent)
 
 By default the agent DaemonSet has the same spec as before: an agent on every node matching the node selector, which runs one collector chosen by the node's OS ID (`SUPPORT_BUNDLE_COLLECTOR`, else `collector-<os-id>`, with the SLES and SLE Micro IDs mapped to `collector-sle-micro-rancher`). The manager waits for the bundles of the Ready nodes with an available network; the others are listed in `NodeErrors`. If some agent pods are still not scheduled after 5 minutes, the collection continues with the nodes that have one. With `SUPPORT_BUNDLE_COLLECTOR=longhorn`, `collector-longhorn` writes the same files as before.
+
+### `--agent-hardened`
+
+- The host is mounted **read-only** (recursively, where supported).
+- SELinux type `spc_t`, `hostPID`, and no ServiceAccount token (`automountServiceAccountToken: false`): the agents only talk to the manager.
+- **Footprint:** requests 64Mi of memory and 64Mi of ephemeral storage, nothing for CPU (a node fully allocated by VMs must still run it); memory is limited to 512Mi. It works in an `emptyDir` capped at 2Gi; its ephemeral-storage limit is that plus 512Mi, above which the kubelet evicts it and the node is reported.
 
 ### `--node-targeting`
 

@@ -209,6 +209,7 @@ func completeWhenExpected(m *SupportBundleManager, nodes ...string) {
 
 type fakeNodeAPI struct {
 	mu       sync.Mutex
+	conflict int // POSTs of the DaemonSet answered with AlreadyExists
 	nodes    []corev1.Node
 	pods     []corev1.Pod
 	ds       *appsv1.DaemonSet
@@ -252,6 +253,12 @@ func (f *fakeNodeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = enc.Encode(list)
 	case r.Method == http.MethodPost && strings.HasSuffix(path, "/daemonsets"):
+		if f.conflict > 0 {
+			f.conflict--
+			w.WriteHeader(http.StatusConflict)
+			_ = enc.Encode(metav1.Status{Status: "Failure", Reason: metav1.StatusReasonAlreadyExists, Code: 409})
+			return
+		}
 		b, _ := io.ReadAll(r.Body)
 		ds := &appsv1.DaemonSet{}
 		_ = json.Unmarshal(b, ds)
@@ -413,6 +420,27 @@ func TestCollectNodeBundlesWithNoCollectableNode(t *testing.T) {
 	require.Len(t, errs, 2)
 	assert.Contains(t, errs[0], "Node dead was not collected")
 	assert.Contains(t, errs[1], "No node can run a collection agent")
+}
+
+// A DaemonSet left by an earlier (evicted) manager pod of the same run is
+// replaced, not taken as a failure that ends the phase without node data.
+func TestCreateReplacesTheDaemonSetOfAnEarlierManagerPod(t *testing.T) {
+	defer func(d time.Duration) { daemonSetReplaceInterval = d }(daemonSetReplaceInterval)
+	daemonSetReplaceInterval = time.Millisecond
+	api := &fakeNodeAPI{conflict: 2, pods: []corev1.Pod{{ObjectMeta: metav1.ObjectMeta{Name: "mgr", UID: "u1",
+		Labels: map[string]string{"app": types.SupportBundleManager, types.SupportBundleLabelKey: "run"}}}}}
+	srv := httptest.NewServer(api)
+	defer srv.Close()
+	k8s, err := client.NewKubernetesClient(context.Background(), &rest.Config{Host: srv.URL, ContentConfig: rest.ContentConfig{ContentType: "application/json"}})
+	require.NoError(t, err)
+	m := &SupportBundleManager{BundleName: "run", PodNamespace: "ns", k8s: k8s}
+	ds, err := (&AgentDaemonSet{sbm: m, targets: []string{"n1"}}).Create("img", "http://x")
+	require.NoError(t, err)
+	assert.Equal(t, "supportbundle-agent-run", ds.Name)
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	assert.True(t, api.deleted, "the earlier DaemonSet was deleted")
+	assert.Equal(t, 0, api.conflict)
 }
 
 func TestNoExpectedNodes(t *testing.T) {
