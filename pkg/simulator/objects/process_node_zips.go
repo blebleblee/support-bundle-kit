@@ -119,6 +119,10 @@ func (o *ObjectManager) ProcessNodeZipObjects() (noStatusObjs []runtime.Object, 
 }
 
 func generateNodeZipList(bundleAbsPath string) ([]string, error) {
+	nodeDir := filepath.Join(bundleAbsPath, DefaultNodeDir)
+	if _, err := os.Stat(nodeDir); os.IsNotExist(err) {
+		return nil, nil
+	}
 
 	var nodeZipList []string
 	err := filepath.Walk(filepath.Join(bundleAbsPath, DefaultNodeDir), func(path string, info os.FileInfo, err error) error {
@@ -127,7 +131,7 @@ func generateNodeZipList(bundleAbsPath string) ([]string, error) {
 			return err
 		}
 
-		if !info.IsDir() && strings.Contains(path, ".zip") {
+		if !info.IsDir() && strings.HasSuffix(path, ".zip") {
 			absPath, err := filepath.Abs(path)
 			if err != nil {
 				return err
@@ -202,7 +206,7 @@ func walkZipFiles(zipFile string) (*v1.Pod, *bundlekit.NodeConfig, error) {
 	for _, f := range r.File {
 
 		// config files
-		if strings.Contains(f.Name, "configs") && !f.FileInfo().IsDir() {
+		if hasDirSegment(f.Name, "configs") && !f.FileInfo().IsDir() {
 			contentBytes, err := ReadContent(f)
 			if err != nil {
 				return pod, nConfig, err
@@ -214,15 +218,14 @@ func walkZipFiles(zipFile string) (*v1.Pod, *bundlekit.NodeConfig, error) {
 			nodeConfigSpec = append(nodeConfigSpec, ncSpec)
 		}
 
-		// generate pod object, skip parent directory
-		if strings.Contains(f.Name, "logs") && !f.FileInfo().IsDir() {
-			containerName := strings.Split(f.Name, ".log")
-			c := v1.Container{
-				Name:  filepath.Base(containerName[0]),
-				Image: "noimage",
-			}
-			containers = append(containers, c)
-		}
+	}
+
+	// one container per log file, named so the apiserver accepts it
+	for _, name := range NodeLogContainerNames(r.File).Names {
+		containers = append(containers, v1.Container{
+			Name:  name,
+			Image: "noimage",
+		})
 	}
 	nConfig.Spec = nodeConfigSpec
 	if len(containers) == 0 {

@@ -19,6 +19,7 @@ import (
 	"github.com/rancher/support-bundle-kit/pkg/simulator/etcd"
 	"github.com/rancher/support-bundle-kit/pkg/simulator/kubelet"
 	"github.com/rancher/support-bundle-kit/pkg/simulator/objects"
+	"github.com/rancher/support-bundle-kit/pkg/simulator/ports"
 )
 
 var (
@@ -28,6 +29,7 @@ var (
 	skipLoad    bool
 	clientQPS   float32
 	clientBurst int
+	simPorts    ports.Ports
 )
 
 var simulatorCmd = &cobra.Command{
@@ -50,7 +52,15 @@ support bundle contents using native k8s tooling like kubectl`,
 		ctx, cancel := context.WithCancel(context.TODO())
 		defer cancel()
 
+		chosen, err := ports.Resolve(simPorts, simHome)
+		if err != nil {
+			logrus.Fatalf("Error choosing ports: %v", err)
+		}
+		logrus.Infof("Ports: apiserver %d, etcd %d (peer %d), kubelet %d", chosen.APIServer, chosen.Etcd, chosen.EtcdPeer, chosen.Kubelet)
+
 		a := apiserver.NewAPIServerConfig(clientQPS, clientBurst)
+		a.Port = chosen.APIServer
+		a.KubeletPort = chosen.Kubelet
 
 		generatedCerts, err := certs.GenerateCerts([]string{"localhost"}, simHome)
 		if err != nil {
@@ -58,7 +68,7 @@ support bundle contents using native k8s tooling like kubectl`,
 		}
 		a.Certs = generatedCerts
 
-		etcdConfig, err := etcd.RunEmbeddedEtcd(ctx, filepath.Join(simHome), generatedCerts)
+		etcdConfig, err := etcd.RunEmbeddedEtcdOnPorts(ctx, filepath.Join(simHome), generatedCerts, chosen.Etcd, chosen.EtcdPeer)
 		if err != nil {
 			logrus.Fatalf("Error setting up embedded etcdserver %v", err)
 		}
@@ -68,6 +78,7 @@ support bundle contents using native k8s tooling like kubectl`,
 		if err != nil {
 			logrus.Fatalf("Error generating kubeconfig %v", err)
 		}
+		logrus.Infof("kubeconfig: %s (server %s)", filepath.Join(simHome, "admin.kubeconfig"), a.Server())
 
 		eg, egctx := errgroup.WithContext(ctx)
 
@@ -75,6 +86,7 @@ support bundle contents using native k8s tooling like kubectl`,
 		if err != nil {
 			logrus.Fatalf("Error initialisting kubelet simulator: %v", err)
 		}
+		k.Port = chosen.Kubelet
 
 		serviceClusterIP, err := GetServiceClusterIP(bundlePath)
 		if err != nil {
@@ -98,6 +110,7 @@ support bundle contents using native k8s tooling like kubectl`,
 		if err != nil {
 			logrus.Fatalf("Error creating object manager %v", err)
 		}
+		o.KubeletPort = chosen.Kubelet
 
 		err = o.WaitForNamespaces(30 * time.Second)
 		if err != nil {
@@ -150,6 +163,11 @@ func init() {
 	simulatorCmd.PersistentFlags().BoolVar(&skipLoad, "skip-load", false, "skip load / re-load of bundle. this will ensure current etcd contents are only accessible")
 	simulatorCmd.PersistentFlags().Float32Var(&clientQPS, "client-qps", apiserver.DefaultClientQPS, "QPS for the kubernete client to push objects to the api server")
 	simulatorCmd.PersistentFlags().IntVar(&clientBurst, "client-burst", apiserver.DefaultClientBurst, "Burst for the kubernete client to push objects to the api server")
+	portHelp := " (-1: the port used last time in sim-home, else %d if free, else any free port; 0: any free port)"
+	simulatorCmd.PersistentFlags().IntVar(&simPorts.APIServer, "apiserver-port", ports.Auto, "apiserver port"+fmt.Sprintf(portHelp, ports.DefaultAPIServer))
+	simulatorCmd.PersistentFlags().IntVar(&simPorts.Etcd, "etcd-port", ports.Auto, "etcd client port"+fmt.Sprintf(portHelp, ports.DefaultEtcd))
+	simulatorCmd.PersistentFlags().IntVar(&simPorts.EtcdPeer, "etcd-peer-port", ports.Auto, "etcd peer port"+fmt.Sprintf(portHelp, ports.DefaultEtcdPeer))
+	simulatorCmd.PersistentFlags().IntVar(&simPorts.Kubelet, "kubelet-port", ports.Auto, "simulated kubelet port"+fmt.Sprintf(portHelp, ports.DefaultKubelet))
 }
 
 // GetServiceClusterIP will return the service cluster IP from the support bundle

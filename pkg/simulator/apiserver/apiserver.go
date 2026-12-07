@@ -33,6 +33,29 @@ type APIServerConfig struct {
 	Config     *rest.Config
 	QPS        float32
 	Burst      int
+	// Port is the secure port (0: 6443).
+	Port int
+	// KubeletPort is where the simulated kubelet listens (0: 10250).
+	KubeletPort int
+}
+
+func (a *APIServerConfig) port() int {
+	if a.Port > 0 {
+		return a.Port
+	}
+	return 6443
+}
+
+func (a *APIServerConfig) kubeletPort() int {
+	if a.KubeletPort > 0 {
+		return a.KubeletPort
+	}
+	return 10250
+}
+
+// Server is the URL clients use.
+func (a *APIServerConfig) Server() string {
+	return fmt.Sprintf("https://localhost:%d", a.port())
 }
 
 const (
@@ -66,9 +89,11 @@ func (a *APIServerConfig) RunAPIServer(ctx context.Context, serviceClusterIP str
 	s.SecureServing.ServerCert.CertKey.CertFile = a.Certs.APICert
 	s.SecureServing.ServerCert.CertKey.KeyFile = a.Certs.APICertKey
 	s.SecureServing.BindAddress = net.ParseIP("0.0.0.0")
-	s.SecureServing.BindPort = 6443
+	s.SecureServing.BindPort = a.port()
+	// nodes without a kubelet endpoint port are reached here
+	s.KubeletConfig.Port = uint(a.kubeletPort())
 	s.Authentication.ServiceAccounts.KeyFiles = []string{a.Certs.ServiceAccountCertKey}
-	s.Authentication.ServiceAccounts.Issuers = []string{"https://localhost:6443"}
+	s.Authentication.ServiceAccounts.Issuers = []string{a.Server()}
 	s.Authentication.ClientCert.ClientCA = a.Certs.CACert
 	s.EventTTL = time.Duration(90 * 24 * time.Hour) // 90 days
 
@@ -111,7 +136,7 @@ func (a *APIServerConfig) GenerateKubeConfig(path string) error {
 
 	cluster := kubeconfig.NewCluster()
 	cluster.CertificateAuthorityData = caCertByte
-	cluster.Server = "https://localhost:6443"
+	cluster.Server = a.Server()
 
 	authInfo := kubeconfig.NewAuthInfo()
 	authInfo.ClientCertificateData = adminCertByte

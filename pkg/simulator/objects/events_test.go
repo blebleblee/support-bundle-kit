@@ -54,16 +54,21 @@ func TestCoreEvents(t *testing.T) {
 			t.Fatalf("error during object housekeeping: %v", err)
 		}
 
-		if _, ok := unstructObj.Object["eventTime"]; !ok {
-			t.Fatalf("expected to find eventTime but did not find one")
+		// core v1 Events keep their legacy debugging fields; eventTime is only
+		// fabricated when there is no first/last timestamp
+		_, hasFirst := unstructObj.Object["firstTimestamp"]
+		_, hasLast := unstructObj.Object["lastTimestamp"]
+		_, hasEventTime := unstructObj.Object["eventTime"]
+		if !hasFirst && !hasLast && !hasEventTime {
+			t.Fatalf("expected an eventTime or a first/last timestamp")
 		}
-
-		if _, ok := unstructObj.Object["reportingController"]; !ok {
-			t.Fatalf("expected to find reportingController but did not find one")
-		}
-
-		if _, ok := unstructObj.Object["reportingInstance"]; !ok {
-			t.Fatalf("expected to find reportingInstance but did not find one")
+		if hasEventTime {
+			if _, ok := unstructObj.Object["reportingComponent"]; !ok {
+				t.Fatalf("expected to find reportingComponent with eventTime")
+			}
+			if _, ok := unstructObj.Object["reportingInstance"]; !ok {
+				t.Fatalf("expected to find reportingInstance with eventTime")
+			}
 		}
 
 		if _, ok := unstructObj.Object["series"]; ok {

@@ -114,63 +114,80 @@ func cleanupSecret(obj *unstructured.Unstructured) error {
 	return nil
 }
 
-// cleanupEvents will remove the fields firstTimestamp, lastTimestamp from the core Event
+// eventStringFields are top-level Event fields that must be strings. A real
+// null in the bundle (e.g. eventTime: null) is treated as missing.
+var eventStringFields = []string{
+	"eventTime", "firstTimestamp", "lastTimestamp", "reportingComponent",
+	"reportingController", "reportingInstance", "action", "reason",
+	"deprecatedFirstTimestamp", "deprecatedLastTimestamp",
+}
+
+func hasStringValue(obj *unstructured.Unstructured, field string) bool {
+	s, ok := obj.Object[field].(string)
+	return ok && s != "" && s != "null"
+}
+
+// cleanupEvent makes collected Events acceptable to the apiserver while
+// keeping their debugging data.
+//
+// Core v1 Events are created with the lenient legacy validation: an Event
+// without eventTime only needs consistent namespaces, so count,
+// firstTimestamp, lastTimestamp and source are kept as collected. Only an
+// Event with neither eventTime nor first/last timestamps gets an eventTime
+// (from creationTimestamp), and any Event with an eventTime gets the
+// reporting fields validation then requires.
+//
+// events.k8s.io Events use the strict validation, which rejects the
+// deprecated* fields, so those are removed there.
 func cleanupEvent(obj *unstructured.Unstructured) error {
-	if obj.GroupVersionKind().Group == "events.k8s.io" {
+	for _, f := range eventStringFields {
+		if v, found := obj.Object[f]; found {
+			if _, isString := v.(string); !isString {
+				delete(obj.Object, f)
+			}
+		}
+	}
+
+	isEventsAPI := obj.GroupVersionKind().Group == "events.k8s.io"
+	if isEventsAPI {
 		unstructured.RemoveNestedField(obj.Object, "deprecatedFirstTimestamp")
 		unstructured.RemoveNestedField(obj.Object, "deprecatedLastTimestamp")
 		unstructured.RemoveNestedField(obj.Object, "deprecatedCount")
 		unstructured.RemoveNestedField(obj.Object, "deprecatedSource")
-		unstructured.RemoveNestedField(obj.Object, "series")
-	} else {
-		// cleanup corev1 Events
-		unstructured.RemoveNestedField(obj.Object, "firstTimestamp")
-		unstructured.RemoveNestedField(obj.Object, "lastTimestamp")
-		unstructured.RemoveNestedField(obj.Object, "count")
-		unstructured.RemoveNestedField(obj.Object, "source")
 	}
-
+	// series must satisfy extra invariants (count >= 2, lastObservedTime) that
+	// collected data does not always meet; count and timestamps carry the same
+	// information for core Events.
 	unstructured.RemoveNestedField(obj.Object, "series")
 
-	orgEventTime, eventOk, err := unstructured.NestedString(obj.Object, "eventTime")
-	if err != nil {
-		return err
-	}
-
-	// apply an eventTime if none is present or is empty
-	if !eventOk || orgEventTime == "" {
-		creationTimeStamp, ok, err := unstructured.NestedString(obj.Object, "metadata", "creationTimestamp")
-		if err != nil {
-			return err
-		}
-
-		// create a new time or convert existing time to UnixMicro
-		var tmpTime time.Time
-		if !ok {
-			tmpTime = time.Now()
-		} else {
-			tmpTime, err = time.Parse(time.RFC3339, creationTimeStamp)
-			if err != nil {
-				return err
+	hasLegacyTime := !isEventsAPI && (hasStringValue(obj, "firstTimestamp") || hasStringValue(obj, "lastTimestamp"))
+	if !hasStringValue(obj, "eventTime") && !hasLegacyTime {
+		delete(obj.Object, "eventTime")
+		tmpTime := time.Now()
+		if creationTimeStamp, ok, _ := unstructured.NestedString(obj.Object, "metadata", "creationTimestamp"); ok {
+			if parsed, err := time.Parse(time.RFC3339, creationTimeStamp); err == nil {
+				tmpTime = parsed
 			}
 		}
-		creationTimeStamp = tmpTime.Format(metav1.RFC3339Micro)
-		err = unstructured.SetNestedField(obj.Object, creationTimeStamp, "eventTime")
-		if err != nil {
+		obj.Object["eventTime"] = tmpTime.Format(metav1.RFC3339Micro)
+	}
+
+	if !hasStringValue(obj, "eventTime") {
+		// legacy core Event: nothing else is required
+		delete(obj.Object, "eventTime")
+		return nil
+	}
+
+	// validation requires these whenever eventTime is set; core v1 Events
+	// call the reporter reportingComponent, events.k8s.io reportingController
+	reporterField := "reportingComponent"
+	if isEventsAPI {
+		reporterField = "reportingController"
+	}
+	for _, f := range []string{reporterField, "reportingInstance", "action", "reason"} {
+		if err := checkAndSetDefaultValue(obj, []string{f}, "sim-generated"); err != nil {
 			return err
 		}
-	}
-
-	if err := checkAndSetDefaultValue(obj, []string{"reportingController"}, "sim-generated"); err != nil {
-		return err
-	}
-
-	if err := checkAndSetDefaultValue(obj, []string{"reportingInstance"}, "sim-generated"); err != nil {
-		return err
-	}
-
-	if err := checkAndSetDefaultValue(obj, []string{"action"}, "sim-generated"); err != nil {
-		return err
 	}
 	return nil
 }
@@ -267,3 +284,113 @@ func cleanupCRDConversion(obj *unstructured.Unstructured) error {
 	unstructured.RemoveNestedField(obj.Object, "spec", "conversion")
 	return nil
 }
+
+// cleanupCRD prepares an exported CRD for the simulator's apiserver.
+func cleanupCRD(obj *unstructured.Unstructured) error {
+	if err := cleanupCRDConversion(obj); err != nil {
+		return err
+	}
+	versions, ok, err := unstructured.NestedSlice(obj.Object, "spec", "versions")
+	if err != nil || !ok {
+		return err
+	}
+	for _, v := range versions {
+		if vm, ok := v.(map[string]interface{}); ok {
+			defaultListMapKeys(vm["schema"])
+		}
+	}
+	return unstructured.SetNestedSlice(obj.Object, versions, "spec", "versions")
+}
+
+// defaultListMapKeys gives every x-kubernetes-list-map-keys property that is
+// neither required nor defaulted the zero value of its type as default.
+// The apiserver rejects such a key, and older bundles lost `default: ""`:
+// the collector wrote it as the "null" placeholder, which cleanupObjects
+// removes (cert-manager's imagePullSecrets, for example).
+func defaultListMapKeys(v interface{}) {
+	switch t := v.(type) {
+	case map[string]interface{}:
+		if keys, ok := t["x-kubernetes-list-map-keys"].([]interface{}); ok {
+			if items, ok := t["items"].(map[string]interface{}); ok {
+				defaultKeys(items, keys)
+			}
+		}
+		for _, val := range t {
+			defaultListMapKeys(val)
+		}
+	case []interface{}:
+		for _, val := range t {
+			defaultListMapKeys(val)
+		}
+	}
+}
+
+func defaultKeys(items map[string]interface{}, keys []interface{}) {
+	props, ok := items["properties"].(map[string]interface{})
+	if !ok {
+		return
+	}
+	required := map[string]bool{}
+	if req, ok := items["required"].([]interface{}); ok {
+		for _, r := range req {
+			if s, ok := r.(string); ok {
+				required[s] = true
+			}
+		}
+	}
+	for _, k := range keys {
+		key, ok := k.(string)
+		if !ok || required[key] {
+			continue
+		}
+		prop, ok := props[key].(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if _, has := prop["default"]; has {
+			continue
+		}
+		switch prop["type"] {
+		case "string":
+			prop["default"] = ""
+		case "integer", "number":
+			prop["default"] = int64(0)
+		}
+	}
+}
+
+// relaxCRDSchemas is used when a CRD is still rejected as invalid: the
+// custom resources then load without validation instead of failing as
+// "kind is not served".
+func relaxCRDSchemas(obj *unstructured.Unstructured) bool {
+	versions, ok, err := unstructured.NestedSlice(obj.Object, "spec", "versions")
+	if err != nil || !ok {
+		return false
+	}
+	for _, v := range versions {
+		vm, ok := v.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		vm["schema"] = map[string]interface{}{
+			"openAPIV3Schema": map[string]interface{}{
+				"type":                                 "object",
+				"x-kubernetes-preserve-unknown-fields": true,
+			},
+		}
+	}
+	if err := unstructured.SetNestedSlice(obj.Object, versions, "spec", "versions"); err != nil {
+		return false
+	}
+	ann := obj.GetAnnotations()
+	if ann == nil {
+		ann = map[string]string{}
+	}
+	ann[SchemaRelaxedAnnotation] = "true"
+	obj.SetAnnotations(ann)
+	return true
+}
+
+// SchemaRelaxedAnnotation marks a CRD loaded with a permissive schema
+// because the bundle's schema was rejected.
+const SchemaRelaxedAnnotation = "sim.harvesterhci.io/schema-relaxed"

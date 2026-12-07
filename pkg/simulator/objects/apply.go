@@ -35,6 +35,11 @@ type ObjectManager struct {
 	kc         *kubernetes.Clientset
 	dc         dynamic.Interface
 	failedObjs []supportbundlekit.FailedObjectSpec
+	// KubeletPort is the port of the simulated kubelet (0: 10250). The
+	// apiserver connects to a node's
+	// status.daemonEndpoints.kubeletEndpoint.Port (the real cluster's port),
+	// so nodes are pointed at it.
+	KubeletPort int
 }
 
 const (
@@ -104,10 +109,7 @@ func (o *ObjectManager) CreateUnstructuredClusterObjects() error {
 		return err
 	}
 
-	// TODO: check all CRDs are created
-	logrus.Info("Sleeping for 5 seconds before applying cluster objects")
-	time.Sleep(5 * time.Second)
-	logrus.Info("Sleeping done")
+	o.waitForCRDsEstablished(crds, CRDEstablishTimeout)
 
 	progressMgr = NewProgressManager("Step 1/4: Cluster objects")
 	err = o.ApplyObjects(clusterObjs, true, nil, progressMgr.progress)
@@ -162,20 +164,32 @@ func (o *ObjectManager) ApplyObjects(objs []runtime.Object, patchStatus bool, sk
 			continue
 		}
 
+		// A single malformed object must not abort the whole load: record
+		// it as a failed object and continue, like kinds that cannot be served.
 		err = cleanupObjects(unstructuredObj.Object)
-		if err != nil {
-			return err
+		if err == nil {
+			//GVK specific cleanup needed before objects can be created
+			err = objectHousekeeping(unstructuredObj)
 		}
-
-		//GVK specific cleanup needed before objects can be created
-		err = objectHousekeeping(unstructuredObj)
+		if err == nil && unstructuredObj.GetKind() == "Node" {
+			err = nodeKubeletPort(unstructuredObj, o.kubeletPort())
+		}
 		if err != nil {
-			return fmt.Errorf("error during housekeeping on objects %v, error: %v", unstructuredObj, err)
+			logrus.WithError(err).Warnf("skipping %s %s/%s: cleanup failed",
+				unstructuredObj.GroupVersionKind().String(), unstructuredObj.GetNamespace(), unstructuredObj.GetName())
+			o.addToFailedObjects(unstructuredObj, fmt.Errorf("error during cleanup: %v", err))
+			continue
 		}
 
 		restMapping, err := findGVR(v.GetObjectKind().GroupVersionKind(), o.config)
 		if err != nil {
-			return fmt.Errorf("error looking up GVR %v for object %v", err, unstructuredObj)
+			// A kind the embedded apiserver cannot serve (CRD failed to
+			// install, API version removed upstream, ...) must not abort the
+			// whole load; record it and continue with the rest.
+			logrus.WithError(err).Warnf("skipping %s %s/%s: kind is not served by the simulator",
+				unstructuredObj.GroupVersionKind().String(), unstructuredObj.GetNamespace(), unstructuredObj.GetName())
+			o.addToFailedObjects(unstructuredObj, err)
+			continue
 		}
 
 		if skipGVR != nil && restMapping.Resource == *skipGVR {
@@ -189,6 +203,17 @@ func (o *ObjectManager) ApplyObjects(objs []runtime.Object, patchStatus bool, sk
 
 		var skipPatchStatus bool
 		resp, err = dr.Create(o.ctx, unstructuredObj, metav1.CreateOptions{})
+		if err != nil && apierrors.IsInvalid(err) && unstructuredObj.GetKind() == "CustomResourceDefinition" &&
+			relaxCRDSchemas(unstructuredObj) {
+			// Load the CRD with a permissive schema so its custom resources
+			// still load; the original error is kept in the failed objects.
+			origErr := err
+			logrus.WithError(err).Warnf("CRD %s rejected, retrying with a permissive schema", unstructuredObj.GetName())
+			resp, err = dr.Create(o.ctx, unstructuredObj, metav1.CreateOptions{})
+			if err == nil {
+				o.addToFailedObjects(unstructuredObj, fmt.Errorf("loaded with a permissive schema (annotation %s) because the bundle's schema was rejected: %v", SchemaRelaxedAnnotation, origErr))
+			}
+		}
 		if err != nil {
 			if apierrors.IsAlreadyExists(err) {
 				resp, err = dr.Get(o.ctx, unstructuredObj.GetName(), metav1.GetOptions{})
@@ -278,9 +303,23 @@ func objectHousekeeping(obj *unstructured.Unstructured) error {
 	case "Ingress":
 		err = cleanupIngress(obj)
 	case "CustomResourceDefinition":
-		err = cleanupCRDConversion(obj)
+		err = cleanupCRD(obj)
 	}
 	return err
+}
+
+func (o *ObjectManager) kubeletPort() int {
+	if o.KubeletPort > 0 {
+		return o.KubeletPort
+	}
+	return 10250
+}
+
+func nodeKubeletPort(obj *unstructured.Unstructured, port int) error {
+	if _, ok, _ := unstructured.NestedMap(obj.Object, "status"); !ok {
+		return nil
+	}
+	return unstructured.SetNestedField(obj.Object, int64(port), "status", "daemonEndpoints", "kubeletEndpoint", "Port")
 }
 
 // wrapper to lookup GVR for usage with dynamic client

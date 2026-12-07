@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"github.com/virtual-kubelet/node-cli/opts"
@@ -30,6 +31,8 @@ type KubeletSimulator struct {
 	ctx        context.Context
 	certs      *certs.CertInfo
 	bundlePath string
+	// Port to listen on (0: 10250).
+	Port int
 }
 
 func NewKubeletSimulator(ctx context.Context, certs *certs.CertInfo, bundlePath string) (*KubeletSimulator, error) {
@@ -46,16 +49,7 @@ func NewKubeletSimulator(ctx context.Context, certs *certs.CertInfo, bundlePath 
 	}, nil
 }
 func (k *KubeletSimulator) RunFakeKubelet() error {
-	routes := http.NewServeMux()
-	podRoutes := api.PodHandlerConfig{
-		RunInContainer:        k.runInContainer,
-		GetContainerLogs:      k.getContainerLogs,
-		GetPods:               k.getPods,
-		StreamIdleTimeout:     defaultStreamIdleTimeout,
-		StreamCreationTimeout: opts.DefaultStreamCreationTimeout,
-	}
-
-	api.AttachPodRoutes(podRoutes, routes, false)
+	routes := k.podRoutes()
 
 	tlsConfig, err := loadTLSConfig(k.ctx, k.certs.KubeletCert, k.certs.KubeletCertKey, k.certs.CACert, true, false)
 	if err != nil {
@@ -67,7 +61,11 @@ func (k *KubeletSimulator) RunFakeKubelet() error {
 		TLSConfig: tlsConfig,
 	}
 
-	l, err := tls.Listen("tcp", "127.0.0.1:10250", tlsConfig)
+	port := k.Port
+	if port <= 0 {
+		port = 10250
+	}
+	l, err := tls.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port), tlsConfig)
 	if err != nil {
 		return err
 	}
@@ -81,6 +79,35 @@ func (k *KubeletSimulator) RunFakeKubelet() error {
 
 	return s.Serve(l)
 
+}
+
+// podRoutes serves the kubelet pod API: logs, exec (no-op) and pods.
+func (k *KubeletSimulator) podRoutes() http.Handler {
+	routes := http.NewServeMux()
+	podRoutes := api.PodHandlerConfig{
+		RunInContainer:        k.runInContainer,
+		GetContainerLogs:      k.getContainerLogs,
+		GetPods:               k.getPods,
+		StreamIdleTimeout:     defaultStreamIdleTimeout,
+		StreamCreationTimeout: opts.DefaultStreamCreationTimeout,
+	}
+	api.AttachPodRoutes(podRoutes, routes, false)
+	return withTailZero(routes)
+}
+
+type tailZeroKey struct{}
+
+// withTailZero marks requests with tailLines=0 in their context: the
+// virtual-kubelet option parser maps it to Tail 0, the same as "not set".
+func withTailZero(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if v := r.URL.Query().Get("tailLines"); v != "" {
+			if n, err := strconv.Atoi(v); err == nil && n == 0 {
+				r = r.WithContext(context.WithValue(r.Context(), tailZeroKey{}, true))
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // runInContainer does nothing
@@ -102,14 +129,16 @@ func (k *KubeletSimulator) getContainerLogs(ctx context.Context, namespace, podN
 	if err != nil {
 		return nil, err
 	}
-	return io.NopCloser(contents), nil
+	tailZero, _ := ctx.Value(tailZeroKey{}).(bool)
+	// Follow: the bundle is a snapshot, the stream ends after the stored log.
+	return filterLogs(contents, opts, tailZero, time.Now()), nil
 }
 
 func readLogFiles(path, namespace, name, container string, loadPrevious bool) (io.Reader, error) {
 
 	// node.zip files need to be handled using the zip file reader
 	if namespace == objects.DefaultPodNamespace {
-		return readZipFiles(path, name, container)
+		return readZipFiles(path, name, container, loadPrevious)
 	}
 
 	abs, err := filepath.Abs(filepath.Join(path, "logs", namespace, name, container+".log"))
@@ -127,7 +156,7 @@ func readLogFiles(path, namespace, name, container string, loadPrevious bool) (i
 	return bytes.NewReader(content), nil
 }
 
-func readZipFiles(path, name, container string) (io.Reader, error) {
+func readZipFiles(path, name, container string, loadPrevious bool) (io.Reader, error) {
 	// generate zip file name
 	abs, err := filepath.Abs(filepath.Join(path, "nodes", fmt.Sprintf("%s.zip", name)))
 
@@ -145,24 +174,25 @@ func readZipFiles(path, name, container string) (io.Reader, error) {
 	if err != nil {
 		return nil, fmt.Errorf("error reading node zip file %s: %v", name, err)
 	}
+	defer func() {
+		_ = r.Close()
+	}()
 
-	var content []byte
-	var found bool
-	for _, f := range r.File {
-		if filepath.Base(f.Name) == fmt.Sprintf("%s.log", container) {
-			content, err = objects.ReadContent(f)
-			if err != nil {
-				return nil, err
-			}
-			found = true
-			break
-		}
+	// Resolve the container through the same mapping that generated the
+	// node pod, so sanitised names (kernel-1, networkmanager) find their file.
+	// The previous log of a node log is its first rotation (kernel -> kernel-1).
+	if loadPrevious {
+		container += "-1"
 	}
-
-	if !found {
-		return nil, fmt.Errorf("could not find log file name %s.log", container)
+	f, ok := objects.NodeLogContainerNames(r.File).Files[container]
+	if !ok {
+		return nil, fmt.Errorf("could not find a log file for container %s", container)
 	}
-	return bytes.NewReader(content), r.Close()
+	content, err := objects.ReadContent(f)
+	if err != nil {
+		return nil, err
+	}
+	return bytes.NewReader(content), nil
 }
 
 func loadTLSConfig(ctx context.Context, certPath, keyPath, caPath string, allowUnauthenticatedClients, authWebhookEnabled bool) (*tls.Config, error) {

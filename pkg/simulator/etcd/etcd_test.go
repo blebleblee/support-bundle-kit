@@ -9,6 +9,7 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 
 	"github.com/rancher/support-bundle-kit/pkg/simulator/certs"
+	"github.com/rancher/support-bundle-kit/pkg/simulator/ports"
 )
 
 // TestRunEmbeddedEtcdWithoutCerts will run an embedded ETCD server without TLS and try to create and read a kv pair
@@ -25,8 +26,12 @@ func TestRunEmbeddedEtcdWithoutCerts(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
+	p, err := ports.Resolve(ports.Ports{}, dir)
+	if err != nil {
+		t.Fatalf("error choosing free ports %v", err)
+	}
 	// run an insecure etcd server
-	e, err := RunEmbeddedEtcd(ctx, dir, nil)
+	e, err := RunEmbeddedEtcdOnPorts(ctx, dir, nil, p.Etcd, p.EtcdPeer)
 	if err != nil {
 		t.Fatalf("error running embedded etcd server %v", err)
 	}
@@ -86,8 +91,12 @@ func TestRunEmbeddedEtcdWithCerts(t *testing.T) {
 		t.Fatalf("error generating certs %v", err)
 	}
 
+	p, err := ports.Resolve(ports.Ports{}, dir)
+	if err != nil {
+		t.Fatalf("error choosing free ports %v", err)
+	}
 	// run etcd server
-	e, err := RunEmbeddedEtcd(ctx, dir, certificates)
+	e, err := RunEmbeddedEtcdOnPorts(ctx, dir, certificates, p.Etcd, p.EtcdPeer)
 	if err != nil {
 		t.Fatalf("error running embedded etcd server %v", err)
 	}

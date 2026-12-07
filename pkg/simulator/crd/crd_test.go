@@ -12,6 +12,7 @@ import (
 	"github.com/rancher/support-bundle-kit/pkg/simulator/apiserver"
 	"github.com/rancher/support-bundle-kit/pkg/simulator/certs"
 	"github.com/rancher/support-bundle-kit/pkg/simulator/etcd"
+	"github.com/rancher/support-bundle-kit/pkg/simulator/ports"
 )
 
 func TestWriteFiles(t *testing.T) {
@@ -49,7 +50,13 @@ func TestInstallCRD(t *testing.T) {
 	}
 	a.Certs = generatedCerts
 
-	etcdConfig, err := etcd.RunEmbeddedEtcd(context.TODO(), filepath.Join(dir), a.Certs)
+	p, err := ports.Resolve(ports.Ports{}, dir)
+	if err != nil {
+		t.Fatalf("error choosing free ports %v", err)
+	}
+	a.Port, a.KubeletPort = p.APIServer, p.Kubelet
+
+	etcdConfig, err := etcd.RunEmbeddedEtcdOnPorts(context.TODO(), filepath.Join(dir), a.Certs, p.Etcd, p.EtcdPeer)
 	if err != nil {
 		t.Fatalf("error setting up embedded etcdserver")
 	}

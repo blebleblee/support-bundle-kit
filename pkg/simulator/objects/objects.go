@@ -25,6 +25,10 @@ func GenerateClusterScopedRuntimeObjects(path string) (crd []runtime.Object, clu
 	if err != nil {
 		return crd, clusterObjs, fmt.Errorf("error generating absolute path %v", err)
 	}
+	if !dirExists(dir) {
+		logrus.Warnf("bundle has no cluster scoped objects (%s missing)", dir)
+		return crd, clusterObjs, nil
+	}
 
 	err = filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
@@ -37,9 +41,13 @@ func GenerateClusterScopedRuntimeObjects(path string) (crd []runtime.Object, clu
 			if err != nil {
 				return err
 			}
-			if strings.Contains(absPath, "apiextensions.k8s.io") {
+			// classify by the path inside the bundle, never by the absolute
+			// path, which may contain anything (e.g. a dir named "events")
+			group := firstPathElement(dir, absPath)
+			switch group {
+			case "apiextensions.k8s.io":
 				crdList = append(crdList, absPath)
-			} else if strings.Contains(absPath, "apiregistration.k8s.io") {
+			case "apiregistration.k8s.io":
 				// we identify the group from the apiservice yaml and add it to skippedGroups to avoid applying it in the simulator. This is needed as the apiservice is not a CRD and is not available in the simulator.
 				content, err := os.ReadFile(absPath)
 				if err != nil {
@@ -48,7 +56,7 @@ func GenerateClusterScopedRuntimeObjects(path string) (crd []runtime.Object, clu
 				if err := appendAPIServicesGroupToSkippedGroups(content); err != nil {
 					return fmt.Errorf("error appending apiservice group to skippedGroups %v", err)
 				}
-			} else {
+			default:
 				noncrdList = append(noncrdList, absPath)
 			}
 
@@ -90,6 +98,10 @@ func GenerateNamespacedRuntimeObjects(path string) (nonpods []runtime.Object, po
 	if err != nil {
 		return nonpods, pods, fmt.Errorf("error generating absolute path %v", err)
 	}
+	if !dirExists(dir) {
+		logrus.Warnf("bundle has no namespaced objects (%s missing)", dir)
+		return nonpods, pods, nil
+	}
 
 	err = filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
@@ -102,9 +114,14 @@ func GenerateNamespacedRuntimeObjects(path string) (nonpods []runtime.Object, po
 			if err != nil {
 				return err
 			}
-			if strings.Contains(absPath, "pods.yaml") && !strings.Contains(absPath, "metrics.k8s.io") {
+			// layout: <namespace>/<group>/<version>/<resource>.yaml or <namespace>/v1/<resource>.yaml
+			rel, _ := filepath.Rel(dir, absPath)
+			parts := strings.Split(filepath.ToSlash(rel), "/")
+			base := filepath.Base(absPath)
+			isMetrics := len(parts) > 1 && parts[1] == "metrics.k8s.io"
+			if base == "pods.yaml" && !isMetrics {
 				podList = append(podList, absPath)
-			} else if strings.Contains(absPath, "events") {
+			} else if base == "events.yaml" {
 				eventsList = append(eventsList, absPath)
 			} else {
 				nonPodList = append(nonPodList, absPath)
@@ -117,6 +134,11 @@ func GenerateNamespacedRuntimeObjects(path string) (nonpods []runtime.Object, po
 	if err != nil {
 		return nonpods, pods, fmt.Errorf("error during dir walk %v", err)
 	}
+
+	// Events are collected through both APIs; they are the same objects. Keep
+	// the core v1 copy (legacy fields: count, first/last timestamps, source)
+	// and only use events.k8s.io where a namespace has no core events file.
+	eventsList = dedupeEventFiles(dir, eventsList)
 
 	// append events to pods to ensure they are created once all pods have been setup
 	podList = append(podList, eventsList...)
@@ -140,6 +162,54 @@ func GenerateNamespacedRuntimeObjects(path string) (nonpods []runtime.Object, po
 	}
 
 	return nonpods, pods, err
+}
+
+// dedupeEventFiles drops <ns>/events.k8s.io/<version>/events.yaml when
+// <ns>/v1/events.yaml exists, and orders core events first.
+func dedupeEventFiles(dir string, files []string) []string {
+	coreNS := map[string]bool{}
+	for _, f := range files {
+		rel, err := filepath.Rel(dir, f)
+		if err != nil {
+			continue
+		}
+		parts := strings.Split(filepath.ToSlash(rel), "/")
+		if len(parts) == 3 && parts[1] == "v1" {
+			coreNS[parts[0]] = true
+		}
+	}
+	var core, other []string
+	for _, f := range files {
+		rel, err := filepath.Rel(dir, f)
+		if err != nil {
+			other = append(other, f)
+			continue
+		}
+		parts := strings.Split(filepath.ToSlash(rel), "/")
+		switch {
+		case len(parts) == 3 && parts[1] == "v1":
+			core = append(core, f)
+		case len(parts) == 4 && parts[1] == "events.k8s.io" && coreNS[parts[0]]:
+			logrus.Debugf("skipping %s, core events of namespace %s are loaded instead", f, parts[0])
+		default:
+			other = append(other, f)
+		}
+	}
+	return append(core, other...)
+}
+
+func dirExists(dir string) bool {
+	info, err := os.Stat(dir)
+	return err == nil && info.IsDir()
+}
+
+// firstPathElement returns the first path element of path below dir.
+func firstPathElement(dir, path string) string {
+	rel, err := filepath.Rel(dir, path)
+	if err != nil {
+		return ""
+	}
+	return strings.Split(filepath.ToSlash(rel), "/")[0]
 }
 
 func GenerateObjects(file string) (obj []runtime.Object, err error) {

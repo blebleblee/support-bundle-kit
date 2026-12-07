@@ -4,8 +4,8 @@ set -e
 
 cd $(dirname $0)/..
 
-# Disable parallel executions as a number of tests need to fire up api/etcd and parallel execution
-# makes these flaky
+# The simulator tests use free ports, so they no longer conflict; -p 1 keeps
+# the load on small CI machines predictable.
 echo "running unit tests"
 go test -p 1 -v ./pkg/simulator/...
 go test -v -cover -coverprofile=cover.out ./pkg/manager/...

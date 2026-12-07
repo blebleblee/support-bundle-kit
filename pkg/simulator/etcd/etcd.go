@@ -25,8 +25,16 @@ const (
 	ClientPort = "2379"
 )
 
+// RunEmbeddedEtcd runs etcd on the default ports.
 func RunEmbeddedEtcd(ctx context.Context, path string, certs *certs.CertInfo) (*EtcdConfig, error) {
-	logrus.Info("Creating embedded etcd server")
+	cp, _ := strconv.Atoi(ClientPort)
+	pp, _ := strconv.Atoi(PeerPort)
+	return RunEmbeddedEtcdOnPorts(ctx, path, certs, cp, pp)
+}
+
+// RunEmbeddedEtcdOnPorts runs etcd with the given client and peer ports.
+func RunEmbeddedEtcdOnPorts(ctx context.Context, path string, certs *certs.CertInfo, clientPort, peerPort int) (*EtcdConfig, error) {
+	logrus.Infof("Creating embedded etcd server (client port %d, peer port %d)", clientPort, peerPort)
 	cfg := embed.NewConfig()
 
 	cfg.Logger = "zap"
@@ -39,10 +47,12 @@ func RunEmbeddedEtcd(ctx context.Context, path string, certs *certs.CertInfo) (*
 	if certs != nil {
 		scheme = "https"
 	}
-	cfg.ListenPeerUrls = []url.URL{{Scheme: scheme, Host: "localhost:" + PeerPort}}
-	cfg.AdvertisePeerUrls = []url.URL{{Scheme: scheme, Host: "localhost:" + PeerPort}}
-	cfg.ListenClientUrls = []url.URL{{Scheme: scheme, Host: "localhost:" + ClientPort}}
-	cfg.AdvertiseClientUrls = []url.URL{{Scheme: scheme, Host: "localhost:" + ClientPort}}
+	peer := "localhost:" + strconv.Itoa(peerPort)
+	client := "localhost:" + strconv.Itoa(clientPort)
+	cfg.ListenPeerUrls = []url.URL{{Scheme: scheme, Host: peer}}
+	cfg.AdvertisePeerUrls = []url.URL{{Scheme: scheme, Host: peer}}
+	cfg.ListenClientUrls = []url.URL{{Scheme: scheme, Host: client}}
+	cfg.AdvertiseClientUrls = []url.URL{{Scheme: scheme, Host: client}}
 
 	cfg.InitialCluster = cfg.InitialClusterFromName(cfg.Name)
 

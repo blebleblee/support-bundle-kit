@@ -29,7 +29,7 @@ The state of the simulator is stored in `$HOME/.sim`, where the users can find a
 export KUBECONFIG=$HOME/.sim/admin.kubeconfig
 ```
 
-This can now be used to interact with the cluster.
+This can now be used to interact with the cluster. The kubeconfig names the apiserver's port: when 6443 is taken (for example by Rancher Desktop), the simulator picks another one and logs it at start-up (see the port flags in the [README](../README.md)).
 
 As part of the supportbundle collection, the bundle contains a ${nodename}.zip file for each node in the cluster in the `$SUPPORTBUNDLE/nodes` directory. 
 

@@ -3,6 +3,7 @@ package kubelet
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/rancher/support-bundle-kit/pkg/simulator/certs"
+	"github.com/rancher/support-bundle-kit/pkg/simulator/ports"
 	"github.com/rancher/support-bundle-kit/pkg/utils"
 )
 
@@ -48,6 +50,12 @@ func TestKubeletSimulator(t *testing.T) {
 	if err != nil {
 		t.Fatalf("error creating new kubelet simulator")
 	}
+	port, err := ports.FreePort()
+	if err != nil {
+		t.Fatalf("error choosing a free port %v", err)
+	}
+	k.Port = port
+	base := fmt.Sprintf("https://localhost:%d", port)
 
 	eg.Go(func() error {
 		return k.RunFakeKubelet()
@@ -66,7 +74,7 @@ func TestKubeletSimulator(t *testing.T) {
 	}
 
 	client := http.Client{Transport: tr, Timeout: 10 * time.Second}
-	resp, err := client.Get("https://localhost:10250/containerLogs/longhorn-system/longhorn-manager-xkf8c/longhorn-manager")
+	resp, err := client.Get(base + "/containerLogs/longhorn-system/longhorn-manager-xkf8c/longhorn-manager")
 	if err != nil {
 		t.Fatalf("error fetching logs from kubelet: %v", err)
 	}
@@ -76,7 +84,7 @@ func TestKubeletSimulator(t *testing.T) {
 	}
 
 	// read log from zip file as well
-	resp, err = client.Get("https://localhost:10250/containerLogs/support-bundle-node-info/harvester-node-0/rke2-server")
+	resp, err = client.Get(base + "/containerLogs/support-bundle-node-info/harvester-node-0/rke2-server")
 	if err != nil {
 		t.Fatalf("error fetching logs from kubelet: %v", err)
 	}
