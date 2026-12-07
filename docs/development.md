@@ -3,7 +3,7 @@
 ## Building the Binaries and Container Images
 
 ### 1. Do You Need to Compile?
-- **Using Prebuilt Images:** If you just want to run the manager on your Kubernetes cluster, you **do not** need to compile anything. The deployment manifests use `rancher/support-bundle-kit:master-head`.
+- **Using Prebuilt Images:** If you just want to run the manager on your Kubernetes cluster, you **do not** need to compile anything. The deployment manifests default to the upstream `rancher/support-bundle-kit:master-head`, which does not contain this fork's changes; builds of this fork are published to `ghcr.io/blebleblee/support-bundle-kit` (see [Images](#images)).
 - **Using Custom Changes:** If you have made changes to the collector scripts or Go source code and want to deploy them to a cluster, you need to compile the binaries and build the container image.
 - **Using the Simulator:** To run the `simulator` CLI tool locally, you can compile the Go binary for your machine.
 
@@ -199,3 +199,28 @@ The change needs to be performed in method `func LogLocation`
 
 	params := url.Values{}
 ```
+
+## Versioning
+
+`scripts/version` (sourced by `scripts/build` and `scripts/package`) sets:
+
+| | Clean tree, HEAD tagged `vX.Y.Z` | Otherwise |
+|---|---|---|
+| `VERSION` (binary, `support-bundle-kit --version`) | `vX.Y.Z` | `v<next patch>-dev.<commits since the last vX.Y.Z tag>+<sha>`, e.g. `v1.1.3-dev.42+99831bd2`; `.dirty` is appended for uncommitted changes |
+| `TAG` (image tag) | `vX.Y.Z` | the same with `+` replaced by `-` (`v1.1.3-dev.42-99831bd2`), since Docker tags cannot contain `+` |
+
+The patch number is bumped for development builds so they sort after the release they are based on (`v1.1.2 < v1.1.3-dev.42 < v1.1.3`). Without any tag the base is `v0.0.1`. In CI the tag is taken from `DRONE_TAG` or, in GitHub Actions, from `GITHUB_REF_NAME` when `GITHUB_REF_TYPE=tag`. The commit count needs the full history: check out with `fetch-depth: 0`. `VERSION` and `TAG` can be overridden from the environment.
+
+## Fork CI
+
+The fork adds its own workflows next to upstream's (`fork-*.yml`). Upstream's publishing workflows (`master.yml`, `tag.yml`, `renovate-vault.yml`) need Rancher's secrets and are disabled in the fork.
+
+| Workflow | Trigger | What it does |
+|---|---|---|
+| `fork-ci.yml` | every push and pull request | `go build ./...`, `go vet` (also with `-tags simroundtrip`), `go test ./pkg/... -count=1`, `bash -n` and `shellcheck -S error` on the scripts |
+| `fork-roundtrip.yml` | push to `master`, manual dispatch | `scripts/test-roundtrip` (bundle → simulator round trip; installs `kubectl`) |
+| `fork-image.yml` | tag `v*`, manual dispatch | `scripts/build`, then a `linux/amd64` + `linux/arm64` image pushed to `ghcr.io/blebleblee/support-bundle-kit:<TAG>`; the job summary prints the digest to pin |
+
+## Images
+
+`fork-image.yml` publishes to the GitHub Container Registry with the workflow's own token (no secrets to set up). Run it from the Actions tab (**Run workflow**) for a development build, or push a tag (`git tag v1.2.0 && git push <remote> v1.2.0`) for a release. Pin images by digest.

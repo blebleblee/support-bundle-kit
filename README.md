@@ -22,6 +22,7 @@ This project contains support bundle scripts and utilities for applications runn
 
 - Harvester: see [standalone mode](./docs/standalone.md) for the sample manifest.
 - Any Kubernetes cluster, with kubectl only: [`hack/collect-standalone.sh`](./docs/standalone.md#collecting-with-kubectl-only).
+- From the Rancher Dashboard: the [Rancher UI extension](./docs/rancher-ui-extension.md).
 
 What the manager collects, excludes and masks, and its options, are described in [Manager options](./docs/manager-options.md). Every new option is off by default, so a manager started without them behaves as before.
 

@@ -1,22 +1,55 @@
 #!/bin/bash
+# Version of this build, sourced by scripts/build and scripts/package.
+#
+# VERSION is a semantic version:
+#   - HEAD is tagged vX.Y.Z (or vX.Y.Z-pre), the tree is clean: that tag
+#   - otherwise: v<next patch after the last vX.Y.Z tag>-dev.<commits since
+#     that tag>+<short sha>[.dirty], e.g. v1.1.3-dev.42+99831bd2. The patch
+#     is bumped so the dev build sorts after the release it is based on
+#     (v1.1.2 < v1.1.3-dev.42 < v1.1.3). Without any tag: v0.0.1-dev.<all
+#     commits>+<sha>.
+# TAG is the image tag: VERSION with "+" replaced by "-" (Docker tags allow
+# only [A-Za-z0-9_.-]). Both can be overridden from the environment.
+# CI checkouts need the full history and tags (fetch-depth: 0) for the count.
 
-if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
-    DIRTY="-dirty"
-fi
-
-COMMIT=$(git rev-parse --short HEAD)
-GIT_TAG=${DRONE_TAG:-$(git tag -l --contains HEAD | head -n 1)}
-
-if [[ -z "$DIRTY" && -n "$GIT_TAG" ]]; then
-    VERSION=$GIT_TAG
+if [ -n "$(git status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+    DIRTY=".dirty"
 else
-    VERSION="${COMMIT}${DIRTY}"
+    DIRTY=""
 fi
 
+COMMIT=$(git rev-parse --short=8 HEAD 2>/dev/null || echo unknown)
+SEMVER_TAG_RE='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
 
-TAG=${TAG:-${VERSION}}
+# a release tag on HEAD: from CI (Drone, GitHub/Gitea Actions) or git
+GIT_TAG=${DRONE_TAG:-}
+if [ -z "$GIT_TAG" ] && [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+    GIT_TAG=${GITHUB_REF_NAME:-}
+fi
+if [ -z "$GIT_TAG" ]; then
+    GIT_TAG=$(git tag -l --points-at HEAD 2>/dev/null | grep -E "$SEMVER_TAG_RE" | sort -V | tail -n 1)
+fi
+
+if [ -z "${VERSION:-}" ]; then
+    if [ -z "$DIRTY" ] && printf '%s' "$GIT_TAG" | grep -Eq "$SEMVER_TAG_RE"; then
+        VERSION=$GIT_TAG
+    else
+        LAST_TAG=$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' 2>/dev/null || true)
+        if printf '%s' "$LAST_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+'; then
+            BASE=${LAST_TAG#v}
+            BASE=${BASE%%-*}
+            COUNT=$(git rev-list --count "${LAST_TAG}..HEAD" 2>/dev/null || echo 0)
+        else
+            BASE=0.0.0
+            COUNT=$(git rev-list --count HEAD 2>/dev/null || echo 0)
+        fi
+        MAJOR=${BASE%%.*}
+        REST=${BASE#*.}
+        MINOR=${REST%%.*}
+        PATCH=${REST#*.}
+        VERSION="v${MAJOR}.${MINOR}.$((PATCH + 1))-dev.${COUNT}+${COMMIT}${DIRTY}"
+    fi
+fi
+
+TAG=${TAG:-${VERSION//+/-}}
 REPO=${REPO:-rancher}
-
-if echo $TAG | grep -q dirty; then
-    TAG=dev
-fi

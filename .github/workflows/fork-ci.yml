@@ -1,0 +1,48 @@
+# Build, vet, unit tests and script checks on every push and pull request.
+# Fork only; upstream builds with pull-request.yml (dapper).
+name: fork-ci
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Tools
+        run: |
+          SUDO=$(command -v sudo || true)
+          $SUDO apt-get update -qq
+          $SUDO apt-get install -y -qq zip shellcheck
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: |
+          go vet ./pkg/...
+          go vet -tags simroundtrip ./pkg/manager/
+
+      - name: Unit tests
+        run: go test ./pkg/... -count=1
+
+      - name: Scripts
+        run: |
+          files="hack/*.sh hack/collector-* hack/sbk-redact-lib.sh scripts/*"
+          for f in $files; do bash -n "$f"; done
+          # errors only: the upstream collectors predate shellcheck. SC2068 and
+          # SC2145 are only in upstream's own code (the units loop of
+          # collector-harvester, scripts/entry), which the fork leaves as is.
+          shellcheck -S error -e SC2068,SC2145 $files

@@ -1,0 +1,66 @@
+# Build the Linux binaries and push a multi-arch image to
+# ghcr.io/<owner>/support-bundle-kit:<TAG> (TAG from scripts/version).
+# Fork only: upstream publishes with master.yml and tag.yml.
+name: fork-image
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    if: github.repository_owner != 'rancher'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Build binaries
+        run: scripts/build
+
+      - name: Tag
+        id: tag
+        run: |
+          source scripts/version
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/support-bundle-kit" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: package/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          provenance: false
+          push: true
+          tags: ${{ steps.tag.outputs.image }}:${{ steps.tag.outputs.tag }}
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+
+      - name: Digest
+        run: |
+          ref="${{ steps.tag.outputs.image }}:${{ steps.tag.outputs.tag }}@${{ steps.build.outputs.digest }}"
+          echo "Pin as: $ref"
+          echo "Pin as: \`$ref\`" >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,33 @@
+# Bundle -> simulator round trip (docs/development.md). Heavier than the unit
+# tests, so it runs on master and on demand.
+name: fork-roundtrip
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+
+jobs:
+  roundtrip:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Tools
+        run: |
+          SUDO=$(command -v sudo || true)
+          $SUDO apt-get update -qq
+          $SUDO apt-get install -y -qq zip
+          version=$(curl -fsSL https://dl.k8s.io/release/stable.txt)
+          arch=$(dpkg --print-architecture)
+          $SUDO curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/${version}/bin/linux/${arch}/kubectl"
+          $SUDO chmod +x /usr/local/bin/kubectl
+
+      - name: Round trip
+        run: scripts/test-roundtrip "$RUNNER_TEMP/roundtrip"
