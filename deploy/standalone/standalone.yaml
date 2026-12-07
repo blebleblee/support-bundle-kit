@@ -1,0 +1,331 @@
+# Standalone support bundle collection, for clusters Rancher cannot reach.
+#
+# Usually applied by hack/collect-standalone.sh, which discovers the cluster's
+# API groups, creates the access token, downloads the bundle and deletes
+# everything again. See docs/standalone.md.
+#
+# To apply it by hand instead:
+#   kubectl create namespace sbk-standalone
+#   kubectl -n sbk-standalone create secret generic sbk-standalone-token \
+#     --from-literal=token="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+#   kubectl apply -f deploy/standalone/standalone.yaml
+# and remove it afterwards with
+#   kubectl delete -f deploy/standalone/standalone.yaml
+#
+# Objects are applied in file order: the RBAC exists before the Job starts.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: sbk-standalone
+  labels:
+    app.kubernetes.io/name: sbk-standalone
+    # The node agents need hostPID and a hostPath mount of /, which the
+    # baseline and restricted Pod Security levels reject.
+    pod-security.kubernetes.io/enforce: privileged
+    pod-security.kubernetes.io/audit: privileged
+    pod-security.kubernetes.io/warn: privileged
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sbk-standalone
+  namespace: sbk-standalone
+  labels:
+    app.kubernetes.io/name: sbk-standalone
+automountServiceAccountToken: true
+---
+# Read-only access, the same shape the Rancher UI extension creates:
+# core resources are listed explicitly (no Secrets, no nodes/proxy, no
+# pods/exec|attach|portforward). Other groups get get/list.
+#
+# A static manifest cannot discover the cluster's API groups, so the groups
+# below are a fixed list of common ones. Groups without credential types get
+# resources "*"; management.cattle.io and fleet.cattle.io list their
+# resources explicitly without the excluded credential types, and
+# ext.cattle.io is not granted. Groups or resources not listed are not
+# collected. hack/collect-standalone.sh replaces these rules with the exact
+# listable resources of the cluster, without the excluded ones.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: sbk-standalone
+  labels:
+    app.kubernetes.io/name: sbk-standalone
+rules:
+  - apiGroups: [""]
+    resources: [pods, pods/log, nodes, events, configmaps, services, endpoints, namespaces,
+      persistentvolumes, persistentvolumeclaims, serviceaccounts, replicationcontrollers,
+      resourcequotas, limitranges, podtemplates, componentstatuses]
+    verbs: [get, list]
+  # BEGIN-GROUP-RULES
+  - apiGroups:
+      - apps
+      - batch
+      - autoscaling
+      - policy
+      - networking.k8s.io
+      - storage.k8s.io
+      - rbac.authorization.k8s.io
+      - apiextensions.k8s.io
+      - admissionregistration.k8s.io
+      - apiregistration.k8s.io
+      - coordination.k8s.io
+      - discovery.k8s.io
+      - scheduling.k8s.io
+      - node.k8s.io
+      - certificates.k8s.io
+      - flowcontrol.apiserver.k8s.io
+      - metrics.k8s.io
+      - provisioning.cattle.io
+      - rke.cattle.io
+      - rke-machine.cattle.io
+      - rke-machine-config.cattle.io
+      - catalog.cattle.io
+      - helm.cattle.io
+      - k3s.cattle.io
+      - upgrade.cattle.io
+      - ui.cattle.io
+      - cluster.x-k8s.io
+      - bootstrap.cluster.x-k8s.io
+      - controlplane.cluster.x-k8s.io
+      - infrastructure.cluster.x-k8s.io
+      - longhorn.io
+      - monitoring.coreos.com
+      - cert-manager.io
+      - traefik.io
+      - traefik.containo.us
+      - harvesterhci.io
+      - network.harvesterhci.io
+      - kubevirt.io
+      - cdi.kubevirt.io
+      - elemental.cattle.io
+    resources: ["*"]
+    verbs: [get, list]
+  # Groups that hold credential types are never granted "*": their
+  # resources are listed without the ones --exclude-rancher-credentials
+  # excludes. ext.cattle.io is not granted at all.
+  - apiGroups: [management.cattle.io]
+    resources: [apiservices, clusterproxyconfigs, clusterroletemplatebindings, clusters,
+      composeconfigs, dynamicschemas, features, fleetworkspaces, globalrolebindings, globalroles,
+      groupmembers, groups, kontainerdrivers, managedcharts, nodedrivers, nodes,
+      podsecurityadmissionconfigurationtemplates, projectnetworkpolicies,
+      projectroletemplatebindings, projects, proxyendpoints, rancherusernotifications,
+      roletemplates, settings, users, clustertemplates, clustertemplaterevisions,
+      catalogtemplates, catalogtemplateversions, nodepools, nodetemplates, multiclusterapps,
+      rkek8ssystemimages, rkek8sserviceoptions, rkeaddons, cisconfigs, cisbenchmarkversions,
+      monitormetrics, clusteralerts, projectalerts, notifiers, clusterloggings, projectloggings,
+      etcdbackups]
+    verbs: [get, list]
+  - apiGroups: [fleet.cattle.io]
+    resources: [bundledeployments, bundlenamespacemappings, bundles, clustergroups,
+      clusterregistrations, clusters, gitreporestrictions, gitrepos, helmops, imagescans, policies,
+      schedules]
+    verbs: [get, list]
+  # END-GROUP-RULES
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: sbk-standalone
+  labels:
+    app.kubernetes.io/name: sbk-standalone
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: sbk-standalone
+subjects:
+  - kind: ServiceAccount
+    name: sbk-standalone
+    namespace: sbk-standalone
+---
+# The manager starts the node agents as a DaemonSet in its own namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: sbk-standalone
+  namespace: sbk-standalone
+  labels:
+    app.kubernetes.io/name: sbk-standalone
+rules:
+  - apiGroups: [apps]
+    resources: [daemonsets]
+    verbs: [create, delete, get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: sbk-standalone
+  namespace: sbk-standalone
+  labels:
+    app.kubernetes.io/name: sbk-standalone
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: sbk-standalone
+subjects:
+  - kind: ServiceAccount
+    name: sbk-standalone
+    namespace: sbk-standalone
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sbk-standalone
+  namespace: sbk-standalone
+  labels:
+    app.kubernetes.io/name: sbk-standalone
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: sbk-standalone
+    app.kubernetes.io/component: manager
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+      protocol: TCP
+---
+# The manager collects, packages and then serves the bundle until it is
+# deleted. activeDeadlineSeconds stops an abandoned run after 2 hours and
+# ttlSecondsAfterFinished removes the finished Job 10 minutes later.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: sbk-standalone
+  namespace: sbk-standalone
+  labels:
+    app.kubernetes.io/name: sbk-standalone
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 7200
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sbk-standalone
+        app.kubernetes.io/component: manager
+        # the labels the manager also accepts to find its own pod
+        app: support-bundle-manager
+        rancher/supportbundle: sbk-standalone
+    spec:
+      serviceAccountName: sbk-standalone
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 5
+      nodeSelector:
+        kubernetes.io/os: linux
+      # BEGIN-PLACEMENT (collect-standalone.sh replaces this block with node
+      # affinity on the nodes that can run the manager and their own taints)
+      # Not "operator: Exists": that also tolerates node.kubernetes.io/not-ready
+      # and unreachable, and the manager could land on a dead node and hang.
+      tolerations:
+        - key: node.kubernetes.io/unschedulable
+          operator: Exists
+          effect: NoSchedule
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+        - key: node-role.kubernetes.io/master
+          operator: Exists
+        - key: node-role.kubernetes.io/etcd
+          operator: Exists
+        - key: CriticalAddonsOnly
+          operator: Exists
+      # END-PLACEMENT
+      containers:
+        - name: manager
+          image: rancher/support-bundle-kit:master-head
+          imagePullPolicy: IfNotPresent
+          args:
+            - /usr/bin/support-bundle-kit
+            - manager
+            - --bundlename=$(SUPPORT_BUNDLE_NAME)
+            - --manager-pod-ip=$(SUPPORT_BUNDLE_MANAGER_POD_IP)
+            - --namespaces=$(SUPPORT_BUNDLE_TARGET_NAMESPACES)
+            - --image-name=$(SUPPORT_BUNDLE_IMAGE)
+            - --image-pull-policy=IfNotPresent
+            - --outdir=/tmp/rke2-support-bundle
+            - --exclude-resources=$(SUPPORT_BUNDLE_EXCLUDE_RESOURCES)
+            - --node-selector=kubernetes.io/os=linux
+            - --node-timeout=$(SUPPORT_BUNDLE_NODE_TIMEOUT)
+            - --taint-toleration=$(SUPPORT_BUNDLE_TAINT_TOLERATION)
+            # Opt-in behaviour of the manager (docs/manager-options.md).
+            - --redact
+            - --secret-scan
+            - --exclude-rancher-credentials
+            - --node-collectors=auto
+            - --agent-hardened
+            - --node-targeting
+            - --strict-exit
+            - --skip-unready-node-pods
+            - --init-container-logs
+            - --pod-log-timeout=20m
+            - --pod-log-stream-timeout=2m
+            - --pod-log-limit-bytes=104857600
+            - --pod-log-tail-lines=500000
+            - --list-request-timeout=60s
+            - --list-resource-timeout=5m
+            - --node-bundle-max-bytes=2147483648
+            - --node-upload-budget-bytes=8589934592
+          env:
+            - name: SUPPORT_BUNDLE_NAME
+              value: sbk-standalone
+            - name: SUPPORT_BUNDLE_MANAGER_POD_IP
+              valueFrom:
+                fieldRef:
+                  apiVersion: v1
+                  fieldPath: status.podIP
+            # The manager finds its own pod (the owner of the agent
+            # DaemonSet) by name.
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  apiVersion: v1
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  apiVersion: v1
+                  fieldPath: metadata.namespace
+            - name: SUPPORT_BUNDLE_IMAGE
+              value: rancher/support-bundle-kit:master-head
+            # The manager adds its built-in namespaces (kube-system, cattle-system, ...);
+            # namespaces that do not exist are recorded in bundleGenerationError.log.
+            - name: SUPPORT_BUNDLE_TARGET_NAMESPACES
+              value: default,kube-system,cattle-system,cattle-fleet-system,cattle-impersonation-system,cert-manager,cattle-monitoring-system,cattle-logging-system,longhorn-system,cattle-neuvector-system,cattle-gatekeeper-system,cattle-istio-system,cattle-elemental-system,harvester-system,cattle-fleet-local-system,cattle-fleet-clusters-system,fleet-default,fleet-local,cattle-global-data,cattle-provisioning-capi-system,cattle-capi-system,cattle-turtles-system,cattle-ui-plugin-system,cattle-resources-system,local
+            # In addition to the credential types (--exclude-rancher-credentials):
+            # events.k8s.io events duplicate the core events.
+            - name: SUPPORT_BUNDLE_EXCLUDE_RESOURCES
+              value: events.events.k8s.io
+            - name: SUPPORT_BUNDLE_NODE_TIMEOUT
+              value: 10m
+            # An empty key without effect tolerates every taint, so agents run on all nodes.
+            - name: SUPPORT_BUNDLE_TAINT_TOLERATION
+              value: ":"
+            # Env only: a flag value would be visible in the process list.
+            - name: SUPPORT_BUNDLE_ACCESS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: sbk-standalone-token
+                  key: token
+          ports:
+            - containerPort: 8080
+              protocol: TCP
+          # The bundle is written to the emptyDir below. The ephemeral-storage
+          # request makes the scheduler pick a node with room for it; the
+          # limit is the emptyDir's sizeLimit plus headroom for the logs.
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+              ephemeral-storage: 1Gi
+            limits:
+              memory: 2Gi
+              ephemeral-storage: 11Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+          volumeMounts:
+            - name: output
+              mountPath: /tmp/rke2-support-bundle
+      volumes:
+        - name: output
+          emptyDir:
+            sizeLimit: 10Gi

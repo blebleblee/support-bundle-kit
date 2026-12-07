@@ -1,0 +1,207 @@
+#!/bin/bash
+# Live test: collect from a cluster in the broken states seen on real clusters,
+# and check that the bundle still has every healthy node, names every node it
+# could not collect, never places an agent on a dead node, and leaves nothing
+# behind.
+#
+# Scenarios (each one collection with hack/collect-standalone.sh):
+#   dead-nodes  Two Node objects without a kubelet: one not Ready (like a node
+#               whose disk filled up and whose kubelet stopped reporting), one
+#               Ready but under DiskPressure. Expected: both reported in
+#               bundleGenerationError.log, no pod ever bound to them, every
+#               real node collected, the run's namespace gone after the run.
+#   cordoned    Every real node cordoned. Expected: all collected (agents are a
+#               DaemonSet and ignore unschedulable).
+#   tainted     Every real node tainted NoSchedule with a custom key. Expected:
+#               the run still starts and all nodes are collected.
+#
+# THIS CHANGES THE CLUSTER: it creates fake Node objects and cordons/taints the
+# real nodes for the duration of a scenario. Everything is reverted on exit,
+# but run it only on a disposable cluster (kind, k3d, Rancher Desktop).
+#
+# Usage: SBK_BROKEN_CLUSTER_OK=1 scripts/test-broken-cluster --context CTX [--image IMAGE] [scenario...]
+set -uo pipefail
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+CONTEXT=""
+IMAGE=""
+SCENARIOS=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --context) CONTEXT=$2; shift 2 ;;
+        --image) IMAGE=$2; shift 2 ;;
+        -h|--help) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) SCENARIOS+=("$1"); shift ;;
+    esac
+done
+[ ${#SCENARIOS[@]} -eq 0 ] && SCENARIOS=(dead-nodes cordoned tainted)
+[ -n "$CONTEXT" ] || { echo "--context is required" >&2; exit 2; }
+[ "${SBK_BROKEN_CLUSTER_OK:-}" = "1" ] || { echo "Set SBK_BROKEN_CLUSTER_OK=1 to confirm that context $CONTEXT is a disposable cluster" >&2; exit 2; }
+
+k() { kubectl --context "$CONTEXT" "$@"; }
+log() { echo "[broken-cluster] $*"; }
+
+RUN_ID=$(head -c 3 /dev/urandom | od -An -tx1 | tr -d ' \n')
+DEAD="sbk-test-dead-$RUN_ID"
+PRESSURE="sbk-test-pressure-$RUN_ID"
+TAINT_KEY="sbk-test.example.com/broken"
+WORK=$(mktemp -d)
+WATCH_PID=""
+KEEP_PID=""
+REAL_NODES=$(k get nodes -l '!sbk-test' -o jsonpath='{.items[*].metadata.name}')
+FAILURES=0
+
+revert() {
+    set +e
+    [ -n "$WATCH_PID" ] && kill "$WATCH_PID" 2>/dev/null
+    [ -n "$KEEP_PID" ] && kill "$KEEP_PID" 2>/dev/null
+    k delete node "$DEAD" "$PRESSURE" --ignore-not-found --wait=false >/dev/null 2>&1
+    for n in $REAL_NODES; do
+        k uncordon "$n" >/dev/null 2>&1
+        k taint node "$n" "$TAINT_KEY-" >/dev/null 2>&1
+    done
+}
+trap 'revert; [ "$FAILURES" -eq 0 ] && rm -rf "$WORK"' EXIT
+trap 'exit 130' INT TERM
+
+check() {
+    # check DESCRIPTION COMMAND...
+    local what=$1; shift
+    if "$@"; then
+        log "  ok:   $what"
+    else
+        log "  FAIL: $what"
+        FAILURES=$((FAILURES + 1))
+    fi
+}
+
+# Runs one collection into $WORK/<scenario>; sets BUNDLE and RUN_RC.
+collect() {
+    local out="$WORK/$1"
+    mkdir -p "$out"
+    local args=(--context "$CONTEXT" --output "$out" --node-timeout 3m --timeout 900)
+    [ -n "$IMAGE" ] && args+=(--image "$IMAGE")
+    bash "$ROOT/hack/collect-standalone.sh" "${args[@]}" > "$out/collect.log" 2>&1
+    RUN_RC=$?
+    BUNDLE=$(ls "$out"/*.zip 2>/dev/null | head -1)
+    RUN_NS=$(sed -n 's/.*namespace \(sbk-[0-9a-f]*\).*/\1/p' "$out/collect.log" | head -1)
+}
+
+# Not "unzip ... | grep -q": under pipefail an early match makes unzip die of
+# SIGPIPE and the pipeline report failure.
+bundle_has_node() { unzip -l "$BUNDLE" > "$WORK/listing" 2>&1; grep "/nodes/$1\.zip$" "$WORK/listing" >/dev/null; }
+errors_mention() { unzip -p "$BUNDLE" '*/bundleGenerationError.log' > "$WORK/errors.log" 2>/dev/null; grep -F "$1" "$WORK/errors.log" >/dev/null; }
+all_real_nodes_collected() {
+    local n
+    for n in $REAL_NODES; do bundle_has_node "$n" || { log "    missing node data: $n"; return 1; }; done
+}
+# Run namespaces are deleted without waiting; give them a minute.
+namespace_gone() {
+    local i
+    [ -n "$RUN_NS" ] || return 0
+    for i in $(seq 1 30); do
+        k get ns "$RUN_NS" >/dev/null 2>&1 || return 0
+        sleep 2
+    done
+    log "    namespace $RUN_NS still present: $(k get ns "$RUN_NS" -o jsonpath='{.status.phase}')"
+    return 1
+}
+nothing_left() {
+    [ -z "$(k get clusterrole,clusterrolebinding -o name 2>/dev/null | grep 'sbk-[0-9a-f]\{8\}')" ]
+}
+
+fake_node() {
+    # fake_node NAME READY DISKPRESSURE: a Node no kubelet backs. Its status is
+    # set through the status subresource and refreshed by keep_status, because
+    # the node lifecycle controller marks a silent node Unknown after ~40s.
+    k apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Node
+metadata:
+  name: $1
+  labels:
+    sbk-test: "true"
+    kubernetes.io/os: linux
+    kubernetes.io/hostname: $1
+EOF
+    set_status "$1" "$2" "$3"
+}
+set_status() {
+    local now
+    now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    # Capacity as a real node reports it: a node with none gets no DaemonSet
+    # pod, which would hide exactly the failure seen on a node whose kubelet
+    # died (an agent placed there never terminates).
+    k patch node "$1" --subresource=status --type=merge -p "{\"status\":{
+      \"capacity\":{\"cpu\":\"4\",\"memory\":\"8Gi\",\"pods\":\"110\",\"ephemeral-storage\":\"50Gi\"},
+      \"allocatable\":{\"cpu\":\"4\",\"memory\":\"8Gi\",\"pods\":\"110\",\"ephemeral-storage\":\"50Gi\"},
+      \"conditions\":[
+      {\"type\":\"Ready\",\"status\":\"$2\",\"reason\":\"SbkTest\",\"lastHeartbeatTime\":\"$now\",\"lastTransitionTime\":\"$now\"},
+      {\"type\":\"DiskPressure\",\"status\":\"$3\",\"reason\":\"SbkTest\",\"lastHeartbeatTime\":\"$now\",\"lastTransitionTime\":\"$now\"}]}}" >/dev/null
+}
+
+scenario_dead_nodes() {
+    log "Scenario dead-nodes: $DEAD (not Ready), $PRESSURE (DiskPressure)"
+    fake_node "$DEAD" False False
+    fake_node "$PRESSURE" True True
+    ( while true; do sleep 15; set_status "$PRESSURE" True True 2>/dev/null; done ) &
+    KEEP_PID=$!
+    # Record every collector pod that gets bound to a fake node during the run
+    # (other DaemonSets, e.g. k3s svclb, may place pods there; not ours to judge).
+    ( while true; do
+        k get pods -A -o jsonpath='{range .items[*]}{.spec.nodeName}{" "}{.metadata.namespace}/{.metadata.name}{"\n"}{end}' 2>/dev/null \
+            | grep -E "^($DEAD|$PRESSURE) (sbk-|support-bundle-)" >> "$WORK/bound-to-fake.txt"
+        sleep 2
+      done ) &
+    WATCH_PID=$!
+
+    collect dead-nodes
+    kill "$WATCH_PID" "$KEEP_PID" 2>/dev/null; WATCH_PID=""; KEEP_PID=""
+
+    check "collection succeeded" [ "$RUN_RC" -eq 0 -a -n "$BUNDLE" ]
+    [ -n "$BUNDLE" ] || return
+    check "every real node collected" all_real_nodes_collected
+    check "not-Ready node reported" errors_mention "$DEAD"
+    check "DiskPressure node reported" errors_mention "$PRESSURE"
+    check "no pod placed on a fake node" [ ! -s "$WORK/bound-to-fake.txt" ]
+    check "run namespace removed" namespace_gone
+    check "no cluster RBAC left" nothing_left
+    k delete node "$DEAD" "$PRESSURE" --ignore-not-found >/dev/null 2>&1
+}
+
+scenario_cordoned() {
+    log "Scenario cordoned: $REAL_NODES"
+    for n in $REAL_NODES; do k cordon "$n" >/dev/null; done
+    collect cordoned
+    for n in $REAL_NODES; do k uncordon "$n" >/dev/null; done
+    check "collection succeeded" [ "$RUN_RC" -eq 0 -a -n "$BUNDLE" ]
+    [ -n "$BUNDLE" ] || return
+    check "every cordoned node collected" all_real_nodes_collected
+    check "run namespace removed" namespace_gone
+}
+
+scenario_tainted() {
+    log "Scenario tainted: $REAL_NODES with $TAINT_KEY:NoSchedule"
+    for n in $REAL_NODES; do k taint node "$n" "$TAINT_KEY=true:NoSchedule" --overwrite >/dev/null; done
+    collect tainted
+    for n in $REAL_NODES; do k taint node "$n" "$TAINT_KEY-" >/dev/null 2>&1; done
+    check "collection succeeded" [ "$RUN_RC" -eq 0 -a -n "$BUNDLE" ]
+    [ -n "$BUNDLE" ] || { tail -5 "$WORK/tainted/collect.log" | sed 's/^/    /'; return; }
+    check "every tainted node collected" all_real_nodes_collected
+    check "run namespace removed" namespace_gone
+}
+
+for s in "${SCENARIOS[@]}"; do
+    case "$s" in
+        dead-nodes) scenario_dead_nodes ;;
+        cordoned) scenario_cordoned ;;
+        tainted) scenario_tainted ;;
+        *) log "unknown scenario $s"; FAILURES=$((FAILURES + 1)) ;;
+    esac
+done
+
+if [ "$FAILURES" -gt 0 ]; then
+    log "$FAILURES check(s) failed; logs and bundles are kept in $WORK"
+    exit 1
+fi
+log "all checks passed"
