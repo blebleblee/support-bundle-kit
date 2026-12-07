@@ -70,6 +70,7 @@ func init() {
 	managerCmd.PersistentFlags().BoolVar(&sbm.SkipUnreadyNodePods, "skip-unready-node-pods", getEnvBool("SUPPORT_BUNDLE_SKIP_UNREADY_NODE_PODS"), "Do not collect the logs of pods on nodes that are not Ready")
 	managerCmd.PersistentFlags().BoolVar(&sbm.InitContainerLogs, "init-container-logs", getEnvBool("SUPPORT_BUNDLE_INIT_CONTAINER_LOGS"), "Collect the logs of init containers too")
 	managerCmd.PersistentFlags().BoolVar(&sbm.ExcludeRancherCredentials, "exclude-rancher-credentials", getEnvBool("SUPPORT_BUNDLE_EXCLUDE_RANCHER_CREDENTIALS"), "Do not collect the Rancher and Fleet resource types that hold credentials (tokens, auth configs, ...)")
+	managerCmd.PersistentFlags().BoolVar(&sbm.NodeTargeting, "node-targeting", getEnvBool("SUPPORT_BUNDLE_NODE_TARGETING"), "Run agents only on Linux nodes that can run them (Ready, no disk or PID pressure, tolerated taints), give up nodes that fail while waiting, and always remove the agents")
 	managerCmd.PersistentFlags().DurationVar(&sbm.NodeTimeout, "node-timeout", parseDurationString(os.Getenv("SUPPORT_BUNDLE_NODE_TIMEOUT")), "The support bundle node collection time out")
 }
 

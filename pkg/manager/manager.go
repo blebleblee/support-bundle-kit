@@ -5,10 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -16,7 +16,6 @@ import (
 	"github.com/pkg/errors"
 	"github.com/rancher/wrangler/pkg/signals"
 	"github.com/sirupsen/logrus"
-	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -72,6 +71,9 @@ type SupportBundleManager struct {
 	// ExcludeRancherCredentials also excludes the Rancher and Fleet resource
 	// types that hold credentials (RancherCredentialResources).
 	ExcludeRancherCredentials bool
+	// NodeTargeting runs agents only on nodes that can run them, gives up
+	// nodes that fail while waiting, and always removes the agents.
+	NodeTargeting bool
 
 	context context.Context
 
@@ -87,6 +89,15 @@ type SupportBundleManager struct {
 	done          bool
 	nodesLock     sync.Mutex
 	expectedNodes map[string]string
+	// allowedNodes are the nodes that may upload a bundle; nil until the
+	// node phase has chosen its target nodes.
+	allowedNodes map[string]bool
+	// receivedNodes are the nodes whose bundle arrived in this phase.
+	receivedNodes map[string]bool
+	// nodeAPIOverride and checkPendingNodes replace the API client and the
+	// pending node check in tests.
+	nodeAPIOverride   agentNodeAPI
+	checkPendingNodes func(pending []string) map[string]string
 }
 
 // DefaultExcludeResources are never collected.
@@ -209,6 +220,14 @@ func (m *SupportBundleManager) Run() error {
 
 	<-m.context.Done()
 	return nil
+}
+
+// stopped is closed when the manager is stopped (nil without a context).
+func (m *SupportBundleManager) stopped() <-chan struct{} {
+	if m.context == nil {
+		return nil
+	}
+	return m.context.Done()
 }
 
 func (m *SupportBundleManager) runAllPhases(requiredPhases []RunPhase, optionalPhases []RunPhase, postPhases []RunPhase) {
@@ -375,9 +394,10 @@ func (m *SupportBundleManager) phaseCollectPrometheusBundle() error {
 func (m *SupportBundleManager) phaseCollectNodeBundles() error {
 	err := m.collectNodeBundles()
 	if err != nil {
-		// Ignore error here, since in some failure cases we might not receive all node bundles.
-		// A support bundle with partital data is also useful.
-		logrus.WithError(err).Error("Failed to collect node bundles")
+		// The run continues: a bundle with only cluster data is still
+		// useful. The failure is recorded in the bundle and in /status so
+		// a bundle without nodes/ is never mistaken for a complete one.
+		m.recordNodeError("Node collection failed, the bundle has no node data: %v\n", err)
 	}
 	return nil
 }
@@ -419,32 +439,31 @@ func (m *SupportBundleManager) initStateStore() {
 	m.state = NewLocalStore(m.PodNamespace, m.BundleName)
 }
 
-// collectNodeBundles spawns a daemonset on each node and waits for agents on
-// each node to push node bundles
-func (m *SupportBundleManager) collectNodeBundles() error {
-	m.ch = make(chan struct{})
-
-	// create a daemonset to collect node bundles and push back
-	agents := &AgentDaemonSet{sbm: m}
-	agentDaemonSet, err := agents.Create(m.ImageName, fmt.Sprintf("http://%s", net.JoinHostPort(m.ManagerPodIP, ManagerPort)))
-	if err != nil {
-		return err
+// recordNodeError appends a line to the bundle's error log and a short
+// message to the NodeErrors of /status.
+func (m *SupportBundleManager) recordNodeError(format string, args ...interface{}) {
+	msg := strings.TrimSpace(fmt.Sprintf(format, args...))
+	logrus.Warn(msg)
+	if len(msg) > 300 {
+		msg = msg[:300] + "..."
 	}
-
-	err = m.refreshNodes(agentDaemonSet)
+	m.status.AddNodeError(msg)
+	f, err := os.OpenFile(filepath.Join(m.getWorkingDir(), "bundleGenerationError.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
-		return err
+		return
 	}
+	defer func() {
+		_ = f.Close()
+	}()
+	_, _ = fmt.Fprintf(f, format, args...)
+}
 
-	m.waitNodesCompleted()
-
-	// Clean up when everything is fine. If something went wrong, keep ds for debugging.
-	// The ds will be garbage-collected when manager pod is gone.
-	err = agents.Cleanup()
-	if err != nil {
-		return errors.Wrap(err, "fail to cleanup agent daemonset")
-	}
-	return nil
+// nodeAllowed reports whether node may upload a bundle: any node until the
+// agent pods are known, then only the nodes running an agent.
+func (m *SupportBundleManager) nodeAllowed(node string) bool {
+	m.nodesLock.Lock()
+	defer m.nodesLock.Unlock()
+	return m.allowedNodes == nil || m.allowedNodes[node]
 }
 
 func (m *SupportBundleManager) verifyNodeBundle(file string) error {
@@ -453,51 +472,6 @@ func (m *SupportBundleManager) verifyNodeBundle(file string) error {
 		_ = f.Close()
 	}
 	return err
-}
-
-func (m *SupportBundleManager) printTimeoutNodes() {
-	for node := range m.expectedNodes {
-		logrus.Warnf("Collection timed out for node: %s", node)
-	}
-}
-
-func (m *SupportBundleManager) waitNodesCompleted() {
-	select {
-	case <-m.ch:
-		logrus.Info("All node bundles are received.")
-	case <-m.timeout():
-		logrus.Info("Some nodes are timeout, not all node bundles are received.")
-		m.printTimeoutNodes()
-	}
-}
-
-func (m *SupportBundleManager) timeout() <-chan time.Time {
-	if m.NodeTimeout == 0 {
-		return time.After(30 * time.Minute) // default time out
-	}
-
-	return time.After(m.NodeTimeout)
-}
-
-func (m *SupportBundleManager) completeNode(node string) {
-	m.nodesLock.Lock()
-	defer m.nodesLock.Unlock()
-
-	_, ok := m.expectedNodes[node]
-	if ok {
-		logrus.Debugf("Complete node %s", node)
-		delete(m.expectedNodes, node)
-	} else {
-		logrus.Warnf("Complete an unknown node %s", node)
-	}
-
-	if len(m.expectedNodes) == 0 {
-		if !m.done {
-			logrus.Debugf("All nodes are completed")
-			close(m.ch)
-			m.done = true
-		}
-	}
 }
 
 func (m *SupportBundleManager) compressBundle() error {
@@ -522,102 +496,98 @@ func (m *SupportBundleManager) compressBundle() error {
 	return nil
 }
 
-func (m *SupportBundleManager) getAgentPodsCreatedBy(daemonSet *appsv1.DaemonSet) (*v1.PodList, error) {
-	startTime := time.Now()
-	ticker := time.NewTicker(types.PodCreationWaitInterval)
-	defer ticker.Stop()
+// agentFailedCreateGrace is how long the DaemonSet controller gets to create
+// the first agent pod before its FailedCreate events are checked.
+var agentFailedCreateGrace = 30 * time.Second
 
-	for range ticker.C {
-		logrus.Debug("Waiting for the creation of agent DaemonSet Pods for scheduled node names collection")
-
-		pods, err := m.k8s.GetPodsListByLabels(m.PodNamespace, fmt.Sprintf("app=%s", types.SupportBundleAgent))
-		if err != nil {
-			return nil, err
-		}
-
-		// Filter out pods not created by the current agent DaemonSet or without assigned node names
-		filteredPods := make([]v1.Pod, 0, len(pods.Items))
-		for _, pod := range pods.Items {
-			if len(pod.OwnerReferences) != 1 {
-				return nil, fmt.Errorf("unexpected OwnerReferences in %v: %+v", pod.Name, pod.OwnerReferences)
+// noAgentPodsMessage explains why the agent DaemonSet has no pods. failed is
+// true when the events show the controller could not create them.
+func noAgentPodsMessage(events *v1.EventList, evErr error, desired int32) (msg string, failed bool) {
+	if evErr == nil && events != nil {
+		var latest *v1.Event
+		for i := range events.Items {
+			e := &events.Items[i]
+			if e.Reason != "FailedCreate" {
+				continue
 			}
-
-			if pod.OwnerReferences[0].Name == daemonSet.Name && pod.Spec.NodeName != "" {
-				filteredPods = append(filteredPods, pod)
+			if latest == nil || eventTime(e).After(eventTime(latest)) {
+				latest = e
 			}
 		}
-
-		// Get the latest agent DaemonSet status
-		daemonSet, err = m.k8s.GetDaemonSetBy(daemonSet.Namespace, daemonSet.Name)
-		if err != nil {
-			return nil, err
-		}
-
-		// Check if all desired Pods have been scheduled
-		if len(filteredPods) != 0 && len(filteredPods) == int(daemonSet.Status.DesiredNumberScheduled) {
-			return &v1.PodList{Items: filteredPods}, nil
-		}
-
-		if time.Since(startTime) > types.PodCreationTimeout {
-			return nil, fmt.Errorf("timed out (%d) waiting for the agent DaemonSet Pods to be scheduled", types.PodCreationTimeout)
+		if latest != nil {
+			reason := strings.TrimSpace(latest.Message)
+			if len(reason) > 400 {
+				reason = reason[:400] + "..."
+			}
+			return "agent DaemonSet created no pods: FailedCreate: " + reason, true
 		}
 	}
-
-	return nil, fmt.Errorf("unexpected error: stopped waiting for creating DaemonSet Pod or timing out")
+	msg = "agent DaemonSet created no pods"
+	switch {
+	case desired == 0:
+		msg += " (no node matches its node selector and tolerations)"
+	case evErr != nil:
+		msg += fmt.Sprintf(" (its events are not readable: %v)", evErr)
+	}
+	return msg, false
 }
 
-func (m *SupportBundleManager) getAgentNodesIn(podList *v1.PodList) ([]*v1.Node, error) {
-	var nodes []*v1.Node
-	for _, pod := range podList.Items {
-		node, err := m.k8s.GetNodeBy(pod.Spec.NodeName)
-		if err != nil {
-			return nil, err
-		}
-
-		nodes = append(nodes, node)
+func eventTime(e *v1.Event) time.Time {
+	switch {
+	case !e.LastTimestamp.IsZero():
+		return e.LastTimestamp.Time
+	case !e.EventTime.IsZero():
+		return e.EventTime.Time
+	default:
+		return e.CreationTimestamp.Time
 	}
-	return nodes, nil
 }
 
-func (m *SupportBundleManager) refreshNodes(agentDaemonSet *appsv1.DaemonSet) error {
-	m.nodesLock.Lock()
-	defer m.nodesLock.Unlock()
-
-	podList, err := m.getAgentPodsCreatedBy(agentDaemonSet)
-	if err != nil {
-		return err
-	}
-
-	nodes, err := m.getAgentNodesIn(podList)
-	if err != nil {
-		return err
-	}
-
-	if len(nodes) == 0 {
-		return errors.New("no nodes are found")
-	}
-
-	m.expectedNodes = make(map[string]string)
-	defer logrus.Debugf("Expecting bundles from nodes: %+v", m.expectedNodes)
-
-NODE_LOOP:
-	for _, node := range nodes {
-		for _, cond := range node.Status.Conditions {
-			switch cond.Type {
-			case v1.NodeReady:
-				if cond.Status != v1.ConditionTrue {
-					continue NODE_LOOP
-				}
-			case v1.NodeNetworkUnavailable:
-				if cond.Status == v1.ConditionTrue {
-					continue NODE_LOOP
-				}
+// splitAgentPods returns the pods of the agent DaemonSet dsName that are
+// scheduled, and the target nodes of those that are not. Pods of other
+// owners (other runs) are ignored.
+func splitAgentPods(pods []v1.Pod, dsName string) ([]v1.Pod, []string) {
+	var scheduled []v1.Pod
+	var unscheduled []string
+	for _, pod := range pods {
+		owned := false
+		for _, ref := range pod.OwnerReferences {
+			if ref.Kind == "DaemonSet" && ref.Name == dsName {
+				owned = true
 			}
 		}
-		m.expectedNodes[node.Name] = ""
+		if !owned {
+			continue
+		}
+		if pod.Spec.NodeName != "" {
+			scheduled = append(scheduled, pod)
+			continue
+		}
+		if node := daemonPodTargetNode(&pod); node != "" {
+			unscheduled = append(unscheduled, node)
+		} else {
+			unscheduled = append(unscheduled, "pod "+pod.Name)
+		}
 	}
+	sort.Strings(unscheduled)
+	return scheduled, unscheduled
+}
 
-	return nil
+// daemonPodTargetNode returns the node a DaemonSet pod is meant for: the
+// DaemonSet controller pins each pod with a metadata.name node affinity.
+func daemonPodTargetNode(pod *v1.Pod) string {
+	aff := pod.Spec.Affinity
+	if aff == nil || aff.NodeAffinity == nil || aff.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution == nil {
+		return ""
+	}
+	for _, term := range aff.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms {
+		for _, f := range term.MatchFields {
+			if f.Key == "metadata.name" && len(f.Values) == 1 {
+				return f.Values[0]
+			}
+		}
+	}
+	return ""
 }
 
 func (m *SupportBundleManager) getNodeSelector() map[string]string {

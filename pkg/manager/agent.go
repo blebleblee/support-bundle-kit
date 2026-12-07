@@ -15,8 +15,13 @@ import (
 	"github.com/rancher/support-bundle-kit/pkg/types"
 )
 
+const linuxOSLabel = "kubernetes.io/os"
+
 type AgentDaemonSet struct {
 	sbm *SupportBundleManager
+	// targets are the only nodes the DaemonSet may run on; nil: every node
+	// matching the node selector.
+	targets []string
 }
 
 func (a *AgentDaemonSet) getDaemonSetName() string {
@@ -44,19 +49,31 @@ func (a *AgentDaemonSet) Create(image string, managerURL string) (*appsv1.Daemon
 	}
 	managerPod := pods.Items[0]
 
+	daemonSet := a.buildDaemonSet(image, managerURL, &managerPod)
+
+	return a.sbm.k8s.CreateDaemonSets(a.sbm.PodNamespace, daemonSet)
+}
+
+func (a *AgentDaemonSet) buildDaemonSet(image string, managerURL string, managerPod *corev1.Pod) *appsv1.DaemonSet {
+	dsName := a.getDaemonSetName()
+
+	var ownerRefs []metav1.OwnerReference
+	if managerPod != nil {
+		ownerRefs = []metav1.OwnerReference{
+			{
+				Name:       managerPod.Name,
+				Kind:       "Pod",
+				UID:        managerPod.UID,
+				APIVersion: "v1",
+			},
+		}
+	}
+
 	daemonSet := &appsv1.DaemonSet{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      dsName,
-			Namespace: a.sbm.PodNamespace,
-			OwnerReferences: []metav1.OwnerReference{
-				{
-					// not sure why managerPod has empty Kind and APIVersion
-					Name:       managerPod.Name,
-					Kind:       "Pod",
-					UID:        managerPod.UID,
-					APIVersion: "v1",
-				},
-			},
+			Name:            dsName,
+			Namespace:       a.sbm.PodNamespace,
+			OwnerReferences: ownerRefs,
 		},
 		Spec: appsv1.DaemonSetSpec{
 			Selector: &metav1.LabelSelector{
@@ -139,20 +156,45 @@ func (a *AgentDaemonSet) Create(image string, managerURL string) (*appsv1.Daemon
 		}
 	}
 
-	switch a.sbm.SpecifyCollector {
-	case "longhorn":
+	if a.sbm.SpecifyCollector == "longhorn" {
 		a.prepareDaemonSetForLonghorn(daemonSet)
 	}
+	if a.sbm.NodeTargeting {
+		spec := &daemonSet.Spec.Template.Spec
+		spec.NodeSelector = a.agentNodeSelector()
+		spec.Affinity = a.agentAffinity()
+	}
 
-	return a.sbm.k8s.CreateDaemonSets(a.sbm.PodNamespace, daemonSet)
+	return daemonSet
 }
 
-func (a *AgentDaemonSet) prepareDaemonSetForLonghorn(daemonset *appsv1.DaemonSet) {
-	daemonset.Spec.Template.Spec.HostPID = true
-	daemonset.Spec.Template.Spec.Containers[0].Env = append(daemonset.Spec.Template.Spec.Containers[0].Env, corev1.EnvVar{
+// prepareDaemonSetForLonghorn gives collector-longhorn the host's process
+// namespace and its log path.
+func (a *AgentDaemonSet) prepareDaemonSetForLonghorn(daemonSet *appsv1.DaemonSet) {
+	daemonSet.Spec.Template.Spec.HostPID = true
+	daemonSet.Spec.Template.Spec.Containers[0].Env = append(daemonSet.Spec.Template.Spec.Containers[0].Env, corev1.EnvVar{
 		Name:  "LONGHORN_LOG_PATH",
 		Value: os.Getenv("LONGHORN_LOG_PATH"),
 	})
+}
+
+// agentAffinity pins the agents to the target nodes, if any.
+func (a *AgentDaemonSet) agentAffinity() *corev1.Affinity {
+	if len(a.targets) == 0 {
+		return nil
+	}
+	return agentNodeAffinity(a.targets)
+}
+
+// agentNodeSelector returns the user's node selector, limited to Linux nodes
+// unless the user chose an OS explicitly (with --node-targeting). Agent
+// pods on Windows nodes never start and would make the manager wait for the full node timeout.
+func (a *AgentDaemonSet) agentNodeSelector() map[string]string {
+	selector := a.sbm.getNodeSelector()
+	if _, ok := selector[linuxOSLabel]; !ok {
+		selector[linuxOSLabel] = "linux"
+	}
+	return selector
 }
 
 func (a *AgentDaemonSet) Cleanup() error {

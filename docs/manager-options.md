@@ -7,6 +7,7 @@ This page describes the manager's opt-in options for collecting from any Kuberne
 | Flag | Environment variable | Default | Effect |
 |---|---|---|---|
 | `--exclude-rancher-credentials` | `SUPPORT_BUNDLE_EXCLUDE_RANCHER_CREDENTIALS=true` | off | Also excludes the Rancher and Fleet types that hold credentials. See [Exclusions](#exclusions). |
+| `--node-targeting` | `SUPPORT_BUNDLE_NODE_TARGETING=true` | off | Runs agents only on nodes that can run them, gives up nodes that fail during the run, and always removes the agents. |
 | `--pod-log-timeout` | `SUPPORT_BUNDLE_POD_LOG_TIMEOUT` | none | Time limit for the whole pod log phase. Logs collected until then are kept; the number of skipped logs is written to `bundleGenerationError.log`. |
 | `--pod-log-stream-timeout` | `SUPPORT_BUNDLE_POD_LOG_STREAM_TIMEOUT` | none | Time limit for one container log. |
 | `--pod-log-limit-bytes` | `SUPPORT_BUNDLE_POD_LOG_LIMIT_BYTES` | none | `limitBytes` of each container log request. |
@@ -19,6 +20,8 @@ This page describes the manager's opt-in options for collecting from any Kuberne
 
 Other behaviour of the HTTP endpoints:
 
+- `/status` has `NodeErrors`, a list of short messages about node data missing from the bundle: the manager pod or the agent pods could not be found or created (with the DaemonSet's `FailedCreate` reason, e.g. a Pod Security violation), nodes whose agent was not scheduled or timed out. It is omitted when empty, so older clients see the same JSON; at most 20 entries, the full list is in `bundleGenerationError.log`. A bundle can be complete (`Progress` 100) and still have `NodeErrors`: show them to the user.
+- `POST /nodes/{name}` rejects names that are not valid node names (`400`), and, once the agent pods are known, nodes that have no agent pod in this run (`403`). Nothing is written for a rejected upload.
 
 ## Exclusions
 
@@ -59,6 +62,17 @@ The list was checked against the `management.cattle.io`, `fleet.cattle.io`, `ext
 ### Known limitations
 
 - **Log size cap:** the kubelet applies `limitBytes` from the start of the selected lines. When the newest `--pod-log-tail-lines` lines are larger than `--pod-log-limit-bytes`, the end of the log is cut off.
+
+## Node collection (agent)
+
+By default the agent DaemonSet has the same spec as before: an agent on every node matching the node selector, which runs one collector chosen by the node's OS ID (`SUPPORT_BUNDLE_COLLECTOR`, else `collector-<os-id>`, with the SLES and SLE Micro IDs mapped to `collector-sle-micro-rancher`). The manager waits for the bundles of the Ready nodes with an available network; the others are listed in `NodeErrors`. If some agent pods are still not scheduled after 5 minutes, the collection continues with the nodes that have one. With `SUPPORT_BUNDLE_COLLECTOR=longhorn`, `collector-longhorn` writes the same files as before.
+
+### `--node-targeting`
+
+- **Which nodes:** when the node phase starts, the manager lists the nodes matching the node selector (with `kubernetes.io/os=linux` added unless an OS is given) and runs an agent only on those that are Ready, have no `DiskPressure`, `PIDPressure` or `NetworkUnavailable` (nodes with `MemoryPressure` are collected: the kubelet still admits the agent, which is Burstable), and have no taint the agent does not tolerate (cordoned nodes that are Ready are collected). A required node affinity names them, so no agent pod is ever placed on a dead node, where it would never terminate. Every other node is listed in `NodeErrors` with the reason.
+- **Nodes failing during the run:** every 20 seconds the manager checks the nodes it still waits for. A node that stops being Ready or is deleted, or whose agent pod fails, is evicted, disappears or cannot start (image pull, crash loop), is given up after two checks in a row and listed in `NodeErrors`; the run does not wait for the node timeout. A bundle such a node uploads later is still kept.
+- **No pods at all:** if the agent DaemonSet has no pod after 30 seconds and its events show `FailedCreate` (for example a namespace enforcing the `baseline` or `restricted` Pod Security level rejects `hostPID` and the `hostPath` mount), the node phase stops with that reason in `NodeErrors`.
+- The agent DaemonSet is always deleted at the end of the node phase, also after an error.
 
 ## Namespaces
 

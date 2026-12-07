@@ -44,7 +44,15 @@ type ManagerStatus struct {
 	Progress     int
 	FileName     string
 	FileSize     int64
+	// NodeErrors are short messages about node data missing from the bundle
+	// (agents not started, nodes timed out); the full list
+	// is in bundleGenerationError.log. Omitted when empty, so older clients
+	// see the same JSON as before. At most MaxStatusNodeErrors entries.
+	NodeErrors []string `json:",omitempty"`
 }
+
+// MaxStatusNodeErrors caps ManagerStatus.NodeErrors.
+const MaxStatusNodeErrors = 20
 
 type SupportBundle struct {
 	metav1.TypeMeta   `json:",inline"`

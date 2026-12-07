@@ -9,11 +9,13 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/rancher/support-bundle-kit/pkg/utils"
 )
@@ -64,6 +66,15 @@ func (s *HttpServer) createNodeBundle(w http.ResponseWriter, req *http.Request) 
 	node := mux.Vars(req)["nodeName"]
 	if node == "" {
 		utils.HttpResponseError(w, http.StatusBadRequest, errors.New("empty node name"))
+		return
+	}
+
+	if errs := validation.IsDNS1123Subdomain(node); len(errs) > 0 {
+		utils.HttpResponseError(w, http.StatusBadRequest, fmt.Errorf("invalid node name: %s", strings.Join(errs, "; ")))
+		return
+	}
+	if !s.manager.nodeAllowed(node) {
+		utils.HttpResponseError(w, http.StatusForbidden, fmt.Errorf("node %s is not part of this collection", node))
 		return
 	}
 

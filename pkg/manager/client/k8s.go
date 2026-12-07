@@ -40,6 +40,13 @@ func (k *KubernetesClient) GetAllPodsList(namespace string) (runtime.Object, err
 	return k.clientSet.CoreV1().Pods(namespace).List(k.Context, metav1.ListOptions{})
 }
 
+// GetEventsFor lists the events about one object of kind in namespace.
+func (k *KubernetesClient) GetEventsFor(namespace, kind, name string) (*corev1.EventList, error) {
+	return k.clientSet.CoreV1().Events(namespace).List(k.Context, metav1.ListOptions{
+		FieldSelector: "involvedObject.kind=" + kind + ",involvedObject.name=" + name,
+	})
+}
+
 func (k *KubernetesClient) GetPodsListByLabels(namespace string, labels string) (*corev1.PodList, error) {
 	return k.clientSet.CoreV1().Pods(namespace).List(k.Context, metav1.ListOptions{LabelSelector: labels})
 }
