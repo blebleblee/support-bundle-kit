@@ -28,6 +28,12 @@ func NewKubernetesClient(ctx context.Context, config *rest.Config) (*KubernetesC
 	}, nil
 }
 
+// Interface returns the clientset, for calls that need their own context
+// (the self-cleanup after the manager's context is cancelled).
+func (k *KubernetesClient) Interface() kubernetes.Interface {
+	return k.clientSet
+}
+
 func (k *KubernetesClient) GetNamespace(namespace string) (*corev1.Namespace, error) {
 	return k.clientSet.CoreV1().Namespaces().Get(k.Context, namespace, metav1.GetOptions{})
 }

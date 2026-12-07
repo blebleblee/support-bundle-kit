@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -32,6 +33,10 @@ And it also waits for reports from support bundle agents. The reports contain:
 		sbm.AccessTokenFromFlag = cmd.Flags().Changed("access-token")
 		if err := sbm.Run(); err != nil {
 			fmt.Fprintf(os.Stderr, "%s\n", err.Error())
+			if errors.Is(err, manager.ErrInterrupted) {
+				// only with --strict-exit
+				os.Exit(manager.InterruptedExitCode)
+			}
 			os.Exit(1)
 		}
 	},
@@ -76,6 +81,8 @@ func init() {
 	managerCmd.PersistentFlags().BoolVar(&sbm.ExcludeRancherCredentials, "exclude-rancher-credentials", getEnvBool("SUPPORT_BUNDLE_EXCLUDE_RANCHER_CREDENTIALS"), "Do not collect the Rancher and Fleet resource types that hold credentials (tokens, auth configs, ...)")
 	managerCmd.PersistentFlags().BoolVar(&sbm.AgentHardened, "agent-hardened", getEnvBool("SUPPORT_BUNDLE_AGENT_HARDENED"), "Hardened agent pods: no API token, read-only host mount, SELinux type spc_t, memory and disk limits, bounded working directory")
 	managerCmd.PersistentFlags().BoolVar(&sbm.NodeTargeting, "node-targeting", getEnvBool("SUPPORT_BUNDLE_NODE_TARGETING"), "Run agents only on Linux nodes that can run them (Ready, no disk or PID pressure, tolerated taints), give up nodes that fail while waiting, and always remove the agents")
+	managerCmd.PersistentFlags().BoolVar(&sbm.SelfCleanup, "self-cleanup", getEnvBool("SUPPORT_BUNDLE_SELF_CLEANUP"), "When stopped, delete the run's namespace (only one labelled as created for this run) and the ClusterRole and ClusterRoleBinding named like the manager's ServiceAccount")
+	managerCmd.PersistentFlags().BoolVar(&sbm.StrictExit, "strict-exit", getEnvBool("SUPPORT_BUNDLE_STRICT_EXIT"), "Exit 1 when the run cannot start and 143 when stopped before the bundle is ready, instead of waiting and exiting 0")
 	managerCmd.PersistentFlags().DurationVar(&sbm.NodeTimeout, "node-timeout", parseDurationString(os.Getenv("SUPPORT_BUNDLE_NODE_TIMEOUT")), "The support bundle node collection time out")
 }
 

@@ -9,6 +9,8 @@ This page describes the manager's opt-in options for collecting from any Kuberne
 | `--exclude-rancher-credentials` | `SUPPORT_BUNDLE_EXCLUDE_RANCHER_CREDENTIALS=true` | off | Also excludes the Rancher and Fleet types that hold credentials. See [Exclusions](#exclusions). |
 | `--agent-hardened` | `SUPPORT_BUNDLE_AGENT_HARDENED=true` | off | Read-only host mount, SELinux `spc_t`, no ServiceAccount token, bounded memory and disk for the agents. |
 | `--node-targeting` | `SUPPORT_BUNDLE_NODE_TARGETING=true` | off | Runs agents only on nodes that can run them, gives up nodes that fail during the run, and always removes the agents. |
+| `--self-cleanup` | `SUPPORT_BUNDLE_SELF_CLEANUP=true` | off | On stop, removes the run's own namespace and cluster RBAC. See [Stopping](#stopping-exit-code-and-self-cleanup). |
+| `--strict-exit` | `SUPPORT_BUNDLE_STRICT_EXIT=true` | off | Exit 1 when the run cannot start, 143 when stopped before the bundle is ready. |
 | `--pod-log-timeout` | `SUPPORT_BUNDLE_POD_LOG_TIMEOUT` | none | Time limit for the whole pod log phase. Logs collected until then are kept; the number of skipped logs is written to `bundleGenerationError.log`. |
 | `--pod-log-stream-timeout` | `SUPPORT_BUNDLE_POD_LOG_STREAM_TIMEOUT` | none | Time limit for one container log. |
 | `--pod-log-limit-bytes` | `SUPPORT_BUNDLE_POD_LOG_LIMIT_BYTES` | none | `limitBytes` of each container log request. |
@@ -32,6 +34,7 @@ Other behaviour of the HTTP endpoints:
 - `/bundle` answers `404` until packaging has finished and the bundle is a regular file. Before, it could return `200` with a broken body while the bundle was still being built.
 - Packaging writes the zip in the manager itself and deletes each collected file as soon as it is in the archive, so it needs about one bundle's worth of disk, not two (`zip -r` kept every source until the end). Files already compressed (node zips, `.gz`, `.txz`) are stored, not compressed again.
 - `POST /nodes/{name}` rejects names that are not valid node names (`400`), and, once the agent pods are known, nodes that have no agent pod in this run (`403`). Nothing is written for a rejected upload.
+- With `--strict-exit`, when the options are invalid or the API cannot be reached, the manager exits with status 1 instead of idling, so the Job or pod shows the failure. Nothing has been started at that point (no HTTP server, no agents). Once collection has started, the manager idles after an error, so the bundle stays downloadable and a restarted pod does not crash-loop.
 
 ## Exclusions
 
@@ -94,3 +97,20 @@ By default the agent DaemonSet has the same spec as before: an agent on every no
 ## Namespaces
 
 The manager always collects its built-in `DefaultNamespaces` (`default`, `kube-system`, `cattle-system`), plus everything passed with `--namespaces`.
+
+## Stopping: exit code and self-cleanup
+
+The manager waits for a stop signal (SIGTERM or SIGINT) after the run and exits `0`, as before.
+
+With `--strict-exit` the exit code says whether the bundle was ready:
+
+- **Bundle ready** (phase `done` reached before the signal): it exits `0`. This is the normal end, when the pod is deleted after the download or the Job's deadline expires.
+- **Bundle not ready** (stopped during collection, e.g. a node drain or an eviction): it exits `143`, so a Job counts the pod as failed and retries it (within its `backoffLimit`) instead of completing without a bundle. A run whose required phase failed also exits `143` when stopped. The signal is handled at once, also in the middle of a phase or while waiting for node bundles: the manager does not finish the phase first, so it exits (and cleans up) inside the grace period instead of being killed.
+
+**Self-cleanup (`--self-cleanup`).** For a client that creates a namespace and cluster RBAC per run: when it stops, the manager removes the objects of its own run, best effort, within at most 4 seconds and one second less than its pod's `terminationGracePeriodSeconds`, in this order: its own namespace, then the ClusterRoleBinding and the ClusterRole named like its pod's `spec.serviceAccountName`. The ClusterRole goes last because it is what allows the other deletions. It does so only when all of these hold:
+
+- the namespace carries `support-bundle-extension.cattle.io/managed=true` and `rancher/supportbundle=<this bundle>` (set by the client that created it);
+- the manager is not in Harvester mode, and the namespace is not a system namespace (`cattle-system`, `kube-system`, `default`, `harvester-system`, ...);
+- the bundle was ready, or the Job's `activeDeadlineSeconds` expired (its `DeadlineExceeded` condition, or less than the pod's grace period left before the deadline). A pod stopped mid-run for another reason leaves everything in place for the Job's retry.
+
+`404 Not Found` and `403 Forbidden` count as done; a `403` is logged. The client's ClusterRole needs `delete` on exactly these three names (`resourceNames`).

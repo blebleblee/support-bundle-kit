@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pkg/errors"
@@ -87,8 +88,16 @@ type SupportBundleManager struct {
 	// NodeTargeting runs agents only on nodes that can run them, gives up
 	// nodes that fail while waiting, and always removes the agents.
 	NodeTargeting bool
+	// SelfCleanup removes the run's own namespace and cluster RBAC when the
+	// manager stops (see selfCleanup for the guards).
+	SelfCleanup bool
+	// StrictExit makes the process fail: exit 1 when the run cannot start,
+	// 143 when it is stopped before the bundle is ready.
+	StrictExit bool
 
 	context context.Context
+	// bundleReady is set when the bundle is ready (phase done) before a stop signal
+	bundleReady atomic.Bool
 
 	restConfig *rest.Config
 	k8s        *client.KubernetesClient
@@ -115,6 +124,10 @@ type SupportBundleManager struct {
 	uploadLock    sync.Mutex
 	uploadedBytes int64
 	uploadSizes   map[string]int64
+
+	// initErr is set when the run could not start at all (bad options,
+	// no API access); the process then exits non-zero.
+	initErr error
 }
 
 // DefaultExcludeResources are never collected.
@@ -237,10 +250,45 @@ func (m *SupportBundleManager) Run() error {
 	m.status.BundleName = m.BundleName
 	m.status.Unlock()
 
-	m.runAllPhases(requiredPhases, optionalPhases, postPhases)
+	// The signal context exists before the first phase, so a stop during
+	// any phase is seen at once.
+	if m.context == nil {
+		m.context = signals.SetupSignalContext()
+	}
+	phases := func() { m.runAllPhases(requiredPhases, optionalPhases, postPhases) }
+	if !m.StrictExit {
+		// The historical behaviour: run the phases, then serve the bundle
+		// until the manager is stopped, and exit 0.
+		phases()
+		<-m.context.Done()
+		_ = m.afterStop()
+		return nil
+	}
+	return m.runUntilStopped(phases)
+}
 
-	<-m.context.Done()
-	return nil
+// runUntilStopped runs the phases in the background and returns when the
+// manager is stopped: at once when the signal arrives during a phase (the
+// phases are abandoned with the process), else after the phases, when the
+// signal comes. A failed init returns its error without waiting.
+func (m *SupportBundleManager) runUntilStopped(phases func()) error {
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		phases()
+	}()
+	select {
+	case <-finished:
+		if m.initErr != nil {
+			// Nothing has started (no HTTP server, no agents): fail visibly
+			// so the Job or Deployment reports the error instead of idling.
+			return m.initErr
+		}
+		<-m.context.Done()
+	case <-m.context.Done():
+		logrus.Warn("Stopped during collection")
+	}
+	return m.afterStop()
 }
 
 // stopped is closed when the manager is stopped (nil without a context).
@@ -324,12 +372,16 @@ func (m *SupportBundleManager) phaseInit() error {
 	// Init default collector
 	m.setCollectionDefaults()
 	if err := m.check(); err != nil {
+		m.initErr = err
 		return err
 	}
 
-	m.context = signals.SetupSignalContext()
+	if m.context == nil {
+		m.context = signals.SetupSignalContext()
+	}
 	err := m.initClients()
 	if err != nil {
+		m.initErr = err
 		return err
 	}
 
@@ -429,6 +481,7 @@ func (m *SupportBundleManager) phasePackaging() error {
 
 func (m *SupportBundleManager) phaseDone() error {
 	logrus.Infof("Support bundle %s ready to download", m.getBundlefile())
+	m.markDone()
 	return nil
 }
 
