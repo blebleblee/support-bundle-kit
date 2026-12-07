@@ -2,7 +2,6 @@ package collectors
 
 import (
 	"io"
-	"regexp"
 	"strings"
 
 	"github.com/Jeffail/gabs/v2"
@@ -59,18 +58,13 @@ func NewCommonModule(discovery *client.DiscoveryClient, encodeFunc encodeToYAMLF
 }
 
 func (c common) toObjCommon(b []byte, groupVersion, kind string) (*gabs.Container, error) {
-	re := regexp.MustCompile(`("[a-zA-Z]+":)(null,)`)
-	replaceString := re.ReplaceAllString(string(b), "$1\"null\",")
-
-	re = regexp.MustCompile(`(\\"[a-zA-Z]+\\":)(null,)`)
-	replaceString = re.ReplaceAllString(replaceString, "$1\\\"null\\\",")
-
-	finalString := strings.ReplaceAll(replaceString, `""`, `"null"`)
-	jsonParsed, err := gabs.ParseJSON([]byte(finalString))
+	data, err := decodeAndNormalize(b, keepsEmptyStrings(groupVersion))
 	if err != nil {
 		logrus.Errorf("Unable to parse json: %s, %s", groupVersion, kind)
 		return nil, err
 	}
+	jsonParsed := gabs.Wrap(data)
+
 	// the yaml contains a list of resources
 	if _, err = jsonParsed.SetP("List", "kind"); err != nil {
 		logrus.Error("Unable to set kind for list.")
@@ -103,7 +97,10 @@ func (c common) toObjCommon(b []byte, groupVersion, kind string) (*gabs.Containe
 		secretsTargetData := getSecretsTargetData()
 		for _, child := range jsonParsed.S("items").Children() {
 			if exists := child.Exists("data"); exists {
-				currentDataItems := child.S("data").Data().(map[string]interface{})
+				currentDataItems, ok := child.S("data").Data().(map[string]interface{})
+				if !ok {
+					continue
+				}
 				newItems := make(map[string]interface{})
 				for key, item := range currentDataItems {
 					if _, exists := secretsTargetData[key]; !exists {

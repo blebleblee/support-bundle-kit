@@ -3,10 +3,16 @@ package manager
 import (
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 
+	"github.com/gorilla/mux"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/rancher/support-bundle-kit/pkg/types"
@@ -177,4 +183,47 @@ func TestRunAllPhases(t *testing.T) {
 			assert.Equal(t, tt.expectedProgress, m.status.Progress, "expected progress %v, got %v")
 		})
 	}
+}
+
+func TestHttpServerBundleEndpoints(t *testing.T) {
+	tempDir := t.TempDir()
+	bundleFileName := "supportbundle_test.zip"
+	bundleFilePath := filepath.Join(tempDir, bundleFileName)
+	require.NoError(t, os.WriteFile(bundleFilePath, []byte("fake-zip-content"), 0644))
+
+	m := &SupportBundleManager{
+		OutputDir:      tempDir,
+		bundleFileName: bundleFileName,
+	}
+
+	r := mux.NewRouter()
+	s := &HttpServer{
+		manager: m,
+	}
+	r.Path("/bundle").Methods("GET").HandlerFunc(s.getBundle)
+
+	// Test /bundle
+	req := httptest.NewRequest("GET", "/bundle", nil)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, "application/zip", w.Header().Get("Content-Type"))
+	assert.Equal(t, "fake-zip-content", w.Body.String())
+}
+
+func TestParseTolerationEmptyKeyToleratesEverything(t *testing.T) {
+	m := &SupportBundleManager{TaintToleration: ":NoSchedule, :NoExecute"}
+	tolerations := m.getTaintToleration()
+	require.Len(t, tolerations, 2)
+	for _, tol := range tolerations {
+		assert.Equal(t, "", tol.Key)
+		assert.Equal(t, corev1.TolerationOpExists, tol.Operator)
+	}
+	assert.Equal(t, corev1.TaintEffectNoSchedule, tolerations[0].Effect)
+	assert.Equal(t, corev1.TaintEffectNoExecute, tolerations[1].Effect)
+
+	all, err := parseToleration(":")
+	require.NoError(t, err)
+	assert.Equal(t, corev1.TolerationOpExists, all.Operator)
+	assert.Equal(t, corev1.TaintEffect(""), all.Effect, "empty effect tolerates every effect")
 }

@@ -14,6 +14,14 @@ type defaultModule struct {
 	nameSpaces []string
 }
 
+// DefaultNamespaces are always collected (objects and pod logs); callers
+// add more with --namespaces.
+var DefaultNamespaces = []string{
+	"default",
+	"kube-system",
+	"cattle-system",
+}
+
 func NewDefaultModule(common *common, name string, ns []string) *defaultModule {
 	return &defaultModule{
 		c:          common,
@@ -26,7 +34,7 @@ func (module defaultModule) generateYAMLs() {
 	logrus.Infof("[%s] generate YAMLs, yamlsDir: %s", module.name, module.c.yamlsDir)
 
 	// Namespaced scope: all resources
-	namespaces := []string{"default", "kube-system", "cattle-system"}
+	namespaces := append([]string{}, DefaultNamespaces...)
 	namespaces = append(namespaces, module.nameSpaces...)
 
 	done := make(map[string]struct{})
@@ -54,16 +62,9 @@ func (module defaultModule) toObj(b []byte, groupVersion, kind string, resources
 }
 
 func (module defaultModule) generateDiscoveredNamespacedYAMLs(namespace string, dir string, errLog io.Writer) {
-	objs, err := module.c.discovery.ResourcesForNamespace(module.toObj, namespace, module.c.exclude, errLog)
-
+	err := module.c.discovery.ResourcesForNamespace(module.toObj, namespace, module.c.exclude, module.c.sinkFactory(dir), errLog)
 	if err != nil {
 		logrus.WithError(err).Error("Unable to fetch namespaced resources")
 		_, _ = fmt.Fprintf(module.c.errorLog, "Unable to fetch namespaced resources: %v\n", err)
-		return
-	}
-
-	for name, obj := range objs {
-		file := filepath.Join(dir, name+".yaml")
-		module.c.encodeFunc(obj, file, errLog)
 	}
 }

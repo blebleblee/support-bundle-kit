@@ -31,34 +31,20 @@ func (module harvesterModule) generateYAMLs() {
 	extraResources := getHarvesterExtraResource()
 	for namespace, resourceLists := range extraResources {
 		dir := filepath.Join(module.c.yamlsDir, "namespaced", namespace)
-		objs, err := module.c.discovery.SpecificResourcesForNamespace(module.toObj, module.name, namespace, resourceLists, module.c.errorLog)
-
+		err := module.c.discovery.SpecificResourcesForNamespace(module.toObj, module.name, namespace, resourceLists, module.c.sinkFactory(dir), module.c.errorLog)
 		if err != nil {
 			logrus.WithError(err).Error("Unable to fetch namespaced resources")
 			_, _ = fmt.Fprintf(module.c.errorLog, "Unable to fetch namespaced resources: %v\n", err)
 			return
 		}
-
-		for name, obj := range objs {
-			file := filepath.Join(dir, name+".yaml")
-			logrus.Debugf("Prepare to encode to yaml file path: %s", file)
-			module.c.encodeFunc(obj, file, module.c.errorLog)
-		}
 	}
 
 	dir := filepath.Join(module.c.yamlsDir, "cluster")
-	objs, err := module.c.discovery.ResourcesForCluster(module.toClusterObj, module.skipClusterObjects, module.c.errorLog)
-
+	err := module.c.discovery.ResourcesForCluster(module.toClusterObj, module.skipClusterObjects, module.c.sinkFactory(dir), module.c.errorLog)
 	if err != nil {
 		logrus.WithError(err).Error("Unable to fetch cluster resources")
 		_, _ = fmt.Fprintf(module.c.errorLog, "Unable to fetch cluster resources: %v\n", err)
 		return
-	}
-
-	for name, obj := range objs {
-		file := filepath.Join(dir, name+".yaml")
-		logrus.Debugf("Prepare to encode to yaml file path: %s", file)
-		module.c.encodeFunc(obj, file, module.c.errorLog)
 	}
 
 }

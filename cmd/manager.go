@@ -3,6 +3,7 @@ package cmd
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -60,7 +61,15 @@ func init() {
 	managerCmd.PersistentFlags().StringSliceVar(&sbm.BundleCollectors, "extra-collectors", getEnvStringSlice("SUPPORT_BUNDLE_EXTRA_COLLECTORS"), "Get extra resource for the specific components e.g., harvester")
 	managerCmd.PersistentFlags().StringVar(&sbm.Description, "description", os.Getenv("SUPPORT_BUNDLE_DESCRIPTION"), "The support bundle description")
 	managerCmd.PersistentFlags().StringVar(&sbm.IssueURL, "issue-url", os.Getenv("SUPPORT_BUNDLE_ISSUE_URL"), "The support bundle issue url")
+	managerCmd.PersistentFlags().DurationVar(&sbm.ListRequestTimeout, "list-request-timeout", parseDurationString(os.Getenv("SUPPORT_BUNDLE_LIST_REQUEST_TIMEOUT")), "Time limit for one list request (one page) of the cluster collection (0: no limit)")
+	managerCmd.PersistentFlags().DurationVar(&sbm.ListResourceTimeout, "list-resource-timeout", parseDurationString(os.Getenv("SUPPORT_BUNDLE_LIST_RESOURCE_TIMEOUT")), "Time limit for all pages of one resource (0: no limit)")
+	managerCmd.PersistentFlags().BoolVar(&sbm.ExcludeRancherCredentials, "exclude-rancher-credentials", getEnvBool("SUPPORT_BUNDLE_EXCLUDE_RANCHER_CREDENTIALS"), "Do not collect the Rancher and Fleet resource types that hold credentials (tokens, auth configs, ...)")
 	managerCmd.PersistentFlags().DurationVar(&sbm.NodeTimeout, "node-timeout", parseDurationString(os.Getenv("SUPPORT_BUNDLE_NODE_TIMEOUT")), "The support bundle node collection time out")
+}
+
+func getEnvBool(key string) bool {
+	v, err := strconv.ParseBool(os.Getenv(key))
+	return err == nil && v
 }
 
 // parseDurationString could parse `1s` and `10m` duration string.

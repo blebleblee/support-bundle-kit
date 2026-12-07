@@ -51,6 +51,14 @@ type SupportBundleManager struct {
 	ExcludeResourceList []string
 	BundleCollectors    []string
 	SpecifyCollector    string
+	// ListRequestTimeout and ListResourceTimeout bound one list request and
+	// all pages of one resource (0: no limit).
+	ListRequestTimeout  time.Duration
+	ListResourceTimeout time.Duration
+
+	// ExcludeRancherCredentials also excludes the Rancher and Fleet resource
+	// types that hold credentials (RancherCredentialResources).
+	ExcludeRancherCredentials bool
 
 	context context.Context
 
@@ -66,6 +74,39 @@ type SupportBundleManager struct {
 	done          bool
 	nodesLock     sync.Mutex
 	expectedNodes map[string]string
+}
+
+// DefaultExcludeResources are never collected.
+var DefaultExcludeResources = []schema.GroupResource{
+	{Group: v1.GroupName, Resource: "secrets"},
+}
+
+// RancherCredentialResources are the Rancher and Fleet types that store
+// tokens, passwords or rendered secret manifests in plain fields. They are
+// excluded with --exclude-rancher-credentials. hack/collect-standalone.sh
+// keeps the same list for its RBAC rules (a test checks it).
+var RancherCredentialResources = []schema.GroupResource{
+	{Group: "management.cattle.io", Resource: "tokens"},
+	{Group: "management.cattle.io", Resource: "clusterregistrationtokens"},
+	{Group: "management.cattle.io", Resource: "samltokens"},
+	// auth provider configs: LDAP service account passwords, OAuth client
+	// secrets and SAML keys of older Rancher versions are inline
+	{Group: "management.cattle.io", Resource: "authconfigs"},
+	// per-user group memberships and external identities (userattributes),
+	// UI preferences, and OIDC provider clients (client secrets)
+	{Group: "management.cattle.io", Resource: "userattributes"},
+	{Group: "management.cattle.io", Resource: "preferences"},
+	{Group: "management.cattle.io", Resource: "oidcclients"},
+	{Group: "fleet.cattle.io", Resource: "contents"},
+	// agent registration tokens of downstream clusters
+	{Group: "fleet.cattle.io", Resource: "clusterregistrationtokens"},
+	{Group: "ext.cattle.io", Resource: "tokens"},
+	{Group: "ext.cattle.io", Resource: "kubeconfigs"},
+	// imperative requests carrying the current and new password
+	{Group: "ext.cattle.io", Resource: "passwordchangerequests"},
+	// Not confirmed to exist in every Rancher version; excluded defensively,
+	// an exclusion of an absent resource is a no-op.
+	{Group: "ext.cattle.io", Resource: "cloudcredentials"},
 }
 
 type RunPhase struct {
@@ -207,12 +248,14 @@ func (m *SupportBundleManager) runPhase(phase RunPhase, progressCount *int, maxP
 	return err
 }
 
-func (m *SupportBundleManager) phaseInit() error {
-	// Init default collector
+// setCollectionDefaults adds the default collectors and resource exclusions.
+func (m *SupportBundleManager) setCollectionDefaults() {
+	client.ListRequestTimeout = m.ListRequestTimeout
+	client.ListResourceBudget = m.ListResourceTimeout
 	m.BundleCollectors = append(m.BundleCollectors, "cluster", "default")
-	m.ExcludeResources = []schema.GroupResource{
-		// Default exclusion
-		{Group: v1.GroupName, Resource: "secrets"},
+	m.ExcludeResources = append([]schema.GroupResource{}, DefaultExcludeResources...)
+	if m.ExcludeRancherCredentials {
+		m.ExcludeResources = append(m.ExcludeResources, RancherCredentialResources...)
 	}
 	for _, res := range m.ExcludeResourceList {
 		gr := schema.ParseGroupResource(res)
@@ -220,6 +263,11 @@ func (m *SupportBundleManager) phaseInit() error {
 			m.ExcludeResources = append(m.ExcludeResources, gr)
 		}
 	}
+}
+
+func (m *SupportBundleManager) phaseInit() error {
+	// Init default collector
+	m.setCollectionDefaults()
 	if err := m.check(); err != nil {
 		return err
 	}

@@ -1,0 +1,47 @@
+# Manager options and exclusions
+
+This page describes the manager's opt-in options for collecting from any Kubernetes cluster: what they collect and exclude. **Every option is off by default**: a manager started without them (Harvester's controller, Longhorn, the sample manifest) collects, names and lays out its bundle as before. Each option can be set as a flag or as an environment variable; the flag wins.
+
+## Options
+
+| Flag | Environment variable | Default | Effect |
+|---|---|---|---|
+| `--exclude-rancher-credentials` | `SUPPORT_BUNDLE_EXCLUDE_RANCHER_CREDENTIALS=true` | off | Also excludes the Rancher and Fleet types that hold credentials. See [Exclusions](#exclusions). |
+| `--list-request-timeout` | `SUPPORT_BUNDLE_LIST_REQUEST_TIMEOUT` | none | Time limit for one list request (one page) of the cluster collection. |
+| `--list-resource-timeout` | `SUPPORT_BUNDLE_LIST_RESOURCE_TIMEOUT` | none | Time limit for all pages of one resource type. A list that hits either limit is recorded as incomplete in `bundleGenerationError.log` and collection moves on. |
+| (none) | `POD_NAMESPACE` | the ServiceAccount namespace | The namespace the manager runs in (downward API). The agent DaemonSet and the state are created there. |
+
+Other behaviour of the HTTP endpoints:
+
+
+## Exclusions
+
+Core `secrets` are never collected, in addition to anything passed with `--exclude-resources`.
+
+With `--exclude-rancher-credentials` these are excluded as well:
+
+| Group | Resource | Why |
+|---|---|---|
+| `management.cattle.io` | `tokens`, `clusterregistrationtokens`, `samltokens`, `authconfigs`, `userattributes`, `preferences`, `oidcclients` | Rancher API and registration tokens; auth provider configs (inline LDAP service account passwords, OAuth client secrets, SAML keys in older versions); per-user identities and group memberships, user preferences, and OIDC provider clients |
+| `fleet.cattle.io` | `contents`, `clusterregistrationtokens` | rendered manifests, often containing Secrets; agent registration tokens |
+| `ext.cattle.io` | `tokens`, `kubeconfigs`, `cloudcredentials`, `passwordchangerequests` | Rancher tokens, kubeconfigs, cloud credentials and password change requests. `cloudcredentials` is excluded defensively: an exclusion of a resource the cluster does not serve has no effect. |
+
+The list was checked against the `management.cattle.io`, `fleet.cattle.io`, `ext.cattle.io`, `provisioning.cattle.io`, `rke.cattle.io` and `rke-machine-config.cattle.io` resources of Rancher 2.16. The other kinds keep their secrets in Secrets or hold only references. Clients that must also run against older manager images, which do not have the flag, should pass the types with `--exclude-resources`.
+
+### Events
+
+`events.k8s.io/v1` events are the same objects as core `v1` events, read through a second API, and both are collected. To keep only the core copy, which has every field the other view has plus `count`, `firstTimestamp`, `lastTimestamp` and `source`, pass `--exclude-resources=events.events.k8s.io`. Bundles with both copies load: the simulator loads the core copy and skips `events.k8s.io` for every namespace that has a core events file.
+
+## Discovery
+
+- Every resource type is listed in pages of 500 objects (`limit`/`continue`), and each page is written to the YAML file before the next is read, so the manager's memory is bounded by a page instead of the largest resource type. The files are byte-identical to an unpaginated listing, so older simulators load them unchanged.
+- If a continue token expires while paging (`410 Gone`), that resource is listed again from the start once. A second expiry, or another error after the first page, keeps the objects already written and is recorded in `bundleGenerationError.log` as an incomplete list.
+- With `--list-request-timeout` and `--list-resource-timeout`, an API that never answers (an aggregated API whose backend hangs) is recorded as incomplete and the collection moves on instead of waiting for the Job deadline.
+
+- API discovery runs once per collection run, not once per namespace.
+- A partially failing discovery (for example an unavailable `metrics.k8s.io` APIService) is tolerated. The remaining groups are collected, and the failure is logged once in `bundleGenerationError.log`.
+- Resources that do not support `list` (`tokenreviews`, `subjectaccessreviews`, `selfsubject*reviews`, `localsubjectaccessreviews`, `bindings`, ...) are skipped instead of producing errors.
+
+## Namespaces
+
+The manager always collects its built-in `DefaultNamespaces` (`default`, `kube-system`, `cattle-system`), plus everything passed with `--namespaces`.
